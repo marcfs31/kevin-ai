@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.13] - 2026-11-28
+
 ### Added
 - Settings, under Tools and internet, has a provider selector and a key field. Saving sends the key to this server, which keeps it in memory until restart and does not store it in the browser. The selector offers OpenAI, Anthropic, xAI, Google Gemini, Mistral, Groq, DeepSeek, OpenRouter, or a custom https address. A custom address must be https, or http on loopback. Saving turns the internet switch on so those models can appear in the picker. Anthropic is rewritten into this page's format. Its temperature control is left off, because current Claude models reject one. A provider stream that stops short stays a failed reply.
 
