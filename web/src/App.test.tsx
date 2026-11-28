@@ -861,6 +861,67 @@ describe('App', () => {
       await screen.findByText('partial');
       expect(select.disabled).toBe(true);
     });
+
+    it('hides an API model while the internet is off and lists it when the internet is on', async () => {
+      mockFetch(
+        () => sseResponse([delta('ok'), FINISH, DONE]),
+        () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: 'qwen', context_length: 8192 },
+                { id: 'api:gpt-4.1-mini', context_length: 128000, kevin: { source: 'api' } },
+              ],
+            }),
+            { status: 200 },
+          ),
+      );
+      renderApp();
+      await screen.findByText('Model: qwen');
+      expect(screen.queryByRole('option', { name: /gpt-4\.1-mini/ })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+      fireEvent.click(await screen.findByLabelText('Allow the tools to use the internet'));
+      const select = (await screen.findByLabelText('Model for this chat')) as HTMLSelectElement;
+      const apiOption = [...select.options].find((o) => o.value === 'api:gpt-4.1-mini');
+      expect(apiOption?.textContent).toContain('gpt-4.1-mini');
+      expect(apiOption?.textContent).not.toContain('api:');
+    });
+
+    it('refuses to send a saved API model while the internet is off and keeps that id', async () => {
+      const fetchMock = mockFetch(
+        () => sseResponse([delta('ok'), FINISH, DONE]),
+        () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: 'qwen', context_length: 8192 },
+                { id: 'api:gpt-4.1-mini', context_length: 128000, kevin: { source: 'api' } },
+              ],
+            }),
+            { status: 200 },
+          ),
+      );
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          activeId: 'c',
+          settings: {},
+          conversations: [{ id: 'c', title: 'API chat', createdAt: 1, updatedAt: 1, model: 'api:gpt-4.1-mini', effort: 'medium', speed: 'balanced', messages: [] }],
+        }),
+      );
+      renderApp();
+      await screen.findByText('Model: qwen');
+      expect(screen.getByText('Turn on internet in Settings to use an API model.')).toBeTruthy();
+      fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'hi from api' } });
+      expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+      expect(fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/completions'))).toHaveLength(0);
+      expect(within(screen.getByRole('log')).queryByText('hi from api')).toBeNull();
+      expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('hi from api');
+      await act(async () => undefined);
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}').conversations[0].model).toBe('api:gpt-4.1-mini');
+    });
   });
 
   describe('compacting', () => {

@@ -139,7 +139,9 @@ Tests: `python3 -m unittest discover -s tools -p 'test_chat_server.py'`.
   the message is sent as it was.
 - **Model picker.** When `/v1/models` lists more than one model, each chat chooses its model
   (sent as `model`), with the context length the server reports for it. The context check,
-  compaction and vision follow that choice.
+  compaction and vision follow that choice. Ids starting with `api:` come from `LM_API_BASE`
+  through `chat_server.py`; the key is `LM_API_KEY` and never reaches the browser. Those rows
+  are hidden while the internet switch is off.
 - **Tools (off by default, Settings).** Offers a calculator and the current time through the
   OpenAI `tools` / `tool_calls` shape (a server with tool support, e.g. lm-serve on Qwen3.5 or
   Gemma 4). Calls and results are shown in a collapsible trace; the loop is capped at 1–20 steps
