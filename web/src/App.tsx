@@ -207,7 +207,13 @@ function Chat({ state, setState, storage, notice }: {
     serverInfo ? { ...serverInfo, models: shownModels.length ? shownModels : serverInfo.models } : null,
     modelId,
   );
-  const requestModel = shownModels.length > 1 ? (requestInfo?.model ?? null) : null;
+  // A saved API id missing from the catalog stays on the request. Falling back, or omitting the
+  // field when one local model remains, would run that chat on the local model.
+  const apiChoice = modelId?.startsWith('api:') ? modelId : null;
+  const apiInCatalog = Boolean(apiChoice && serverInfo?.models.some((m) => m.id === apiChoice));
+  const requestModel = apiChoice && !apiInCatalog ? apiChoice : shownModels.length > 1 ? (requestInfo?.model ?? null) : null;
+  const savedInShown = shownModels.some((m) => m.id === modelId);
+  const offerLocalEscape = Boolean(apiChoice && !internetOn && shownModels.length > 0 && !savedInShown);
 
   const fetchInfo = useCallback((signal?: AbortSignal) => {
     fetchServerInfo(signal).then(
@@ -296,7 +302,7 @@ function Chat({ state, setState, storage, notice }: {
   };
 
   const compactNow = async () => {
-    if (controllerRef.current || !active) return;
+    if (controllerRef.current || !active || apiBlocked) return;
     const plan = planCompaction(active.messages);
     if (!plan) return;
     const controller = new AbortController();
@@ -378,7 +384,7 @@ function Chat({ state, setState, storage, notice }: {
   // The last reply failed (server down, stream cut): drop it and ask again from the same point,
   // so once the server is back one click carries on, tool steps already run included.
   const failedLast = active?.messages[active.messages.length - 1];
-  const canRetry = !busy && failedLast?.role === 'assistant' && failedLast.status === 'error';
+  const canRetry = !busy && failedLast?.role === 'assistant' && failedLast.status === 'error' && !apiBlocked;
   const retry = () => {
     if (controllerRef.current || !active || !canRetry || failedLast?.role !== 'assistant' || apiBlocked) return;
     const prior = active.messages.slice(0, -1);
@@ -388,7 +394,7 @@ function Chat({ state, setState, storage, notice }: {
   };
 
   // After deleting a reply, the chat can end on a user message: regenerate asks again from there.
-  const canRegenerate = !busy && failedLast?.role === 'user';
+  const canRegenerate = !busy && failedLast?.role === 'user' && !apiBlocked;
   const regenerate = () => {
     if (controllerRef.current || !active || !canRegenerate || apiBlocked) return;
     stickRef.current = true;
@@ -512,7 +518,7 @@ function Chat({ state, setState, storage, notice }: {
   const lastSummary = lastSummaryIndex(messages);
   // The replies after your last message are the run that is going now (or just ended): their tools are shown open meanwhile.
   const lastUserIndex = messages.reduce((last, m, i) => (m.role === 'user' ? i : last), -1);
-  const canCompact = active !== null && planCompaction(active.messages) !== null;
+  const canCompact = active !== null && planCompaction(active.messages) !== null && !apiBlocked;
 
   return (
     <div className={`app${sidebarOpen ? ' sidebar-open' : ''}${statsPane === 'closed' ? '' : ` stats-${statsPane}`}`}>
@@ -549,10 +555,11 @@ function Chat({ state, setState, storage, notice }: {
             serverLine && <span className="server-msg">{serverLine}</span>
           )}
           {server.kind === 'error' && <ModelCtxPicker modelName={null} contextLength={null} busy={busy} onStarted={onServeStarted} />}
-          {shownModels.length > 1 && (
+          {(shownModels.length > 1 || offerLocalEscape) && (
             <ChatModelSelect
               models={shownModels}
-              value={shownModels.some((m) => m.id === (info?.model ?? '')) ? (info?.model ?? '') : (shownModels[0]?.id ?? '')}
+              value={savedInShown ? (modelId ?? '') : offerLocalEscape ? '' : (shownModels[0]?.id ?? '')}
+              placeholder={offerLocalEscape ? t('chatModel.offlineApi') : undefined}
               disabled={busy}
               onChange={(id) => (active ? updateConv(active.id, (c) => ({ ...c, model: id })) : setDraftModel(id))}
             />

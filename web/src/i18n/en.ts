@@ -173,6 +173,7 @@ export const en = {
   'chatModel.groupLocal': 'On this machine',
   'chatModel.groupApi': 'API',
   'chatModel.needInternet': 'Turn on internet in Settings to use an API model.',
+  'chatModel.offlineApi': 'Choose a model on this machine',
 
   'compact.button': 'Compact chat',
   'compact.group': 'Compacting',

@@ -922,6 +922,184 @@ describe('App', () => {
       await act(async () => undefined);
       expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}').conversations[0].model).toBe('api:gpt-4.1-mini');
     });
+
+    it('keeps a saved API model on the request when the catalog no longer lists it', async () => {
+      const messages = Array.from({ length: 4 }, (_, i) => [
+        { id: `u${i}`, role: 'user', content: `question ${i}`, typed: `question ${i}`, attachmentNames: [], createdAt: 1 },
+        { id: `a${i}`, role: 'assistant', content: `answer ${i}`, reasoning: '', status: 'done', error: null, stats: null, createdAt: 1 },
+      ]).flat();
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          activeId: 'c',
+          settings: { tools: false, internet: { on: true, searchUrl: 'http://127.0.0.1:8888' } },
+          conversations: [{ id: 'c', title: 'API chat', createdAt: 1, updatedAt: 1, model: 'api:gpt-4.1-mini', effort: 'medium', speed: 'balanced', messages }],
+        }),
+      );
+      const fetchMock = mockFetch(
+        (_u, init) => {
+          const summary = String(JSON.parse(String(init?.body)).messages[0]?.content ?? '').startsWith('You compress');
+          return sseResponse([delta(summary ? 'summed' : 'sent'), FINISH, DONE]);
+        },
+        () => new Response(JSON.stringify({ data: [{ id: 'qwen', context_length: 8192 }] }), { status: 200 }),
+      );
+      renderApp();
+      await screen.findByText('Model: qwen');
+      fireEvent.click(await screen.findByRole('button', { name: 'Compact chat' }));
+      expect(await screen.findByText(/Compacted:/)).toBeTruthy();
+      expect(bodyOf(fetchMock, 0).model).toBe('api:gpt-4.1-mini');
+      typeAndSend('next');
+      expect(await screen.findByText('sent')).toBeTruthy();
+      expect(bodyOf(fetchMock, 1).model).toBe('api:gpt-4.1-mini');
+    });
+
+    it('still offers the local model when internet is off and the saved model is an API id', async () => {
+      mockFetch(
+        () => sseResponse([delta('ok'), FINISH, DONE]),
+        () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: 'qwen', context_length: 8192 },
+                { id: 'api:gpt-4.1-mini', context_length: 128000, kevin: { source: 'api' } },
+              ],
+            }),
+            { status: 200 },
+          ),
+      );
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          activeId: 'c',
+          settings: {},
+          conversations: [{ id: 'c', title: 'API chat', createdAt: 1, updatedAt: 1, model: 'api:gpt-4.1-mini', effort: 'medium', speed: 'balanced', messages: [] }],
+        }),
+      );
+      renderApp();
+      await screen.findByText('Model: qwen');
+      const select = (await screen.findByLabelText('Model for this chat')) as HTMLSelectElement;
+      expect(select.value).toBe('');
+      expect([...select.options].some((o) => o.value === 'qwen')).toBe(true);
+      expect([...select.options].some((o) => o.value.startsWith('api:'))).toBe(false);
+      expect(screen.getByText('Turn on internet in Settings to use an API model.')).toBeTruthy();
+      fireEvent.change(select, { target: { value: 'qwen' } });
+      await act(async () => undefined);
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}').conversations[0].model).toBe('qwen');
+      expect(screen.queryByText('Turn on internet in Settings to use an API model.')).toBeNull();
+    });
+
+    it('does not clear a compaction failure, and hides Retry and Regenerate, while an API chat is offline', async () => {
+      const turn = (i: number) => [
+        { id: `u${i}`, role: 'user', content: `question ${i}`, typed: `question ${i}`, attachmentNames: [], createdAt: 1 },
+        { id: `a${i}`, role: 'assistant', content: `answer ${i}`, reasoning: '', status: 'done', error: null, stats: null, createdAt: 1 },
+      ];
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          activeId: 'c',
+          settings: { tools: false, internet: { on: true, searchUrl: 'http://127.0.0.1:8888' } },
+          conversations: [{
+            id: 'c',
+            title: 'API chat',
+            createdAt: 1,
+            updatedAt: 1,
+            model: 'api:gpt-4.1-mini',
+            effort: 'medium',
+            speed: 'balanced',
+            messages: [...turn(0), ...turn(1), ...turn(2), ...turn(3)],
+          }],
+        }),
+      );
+      const fetchMock = mockFetch(
+        (_u, init) => {
+          const summary = String(JSON.parse(String(init?.body)).messages[0].content).startsWith('You compress');
+          return summary ? sseResponse([FINISH, DONE]) : sseResponse([delta('ok'), FINISH, DONE]);
+        },
+        () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: 'qwen', context_length: 8192 },
+                { id: 'api:gpt-4.1-mini', context_length: 128000, kevin: { source: 'api' } },
+              ],
+            }),
+            { status: 200 },
+          ),
+      );
+      renderApp();
+      fireEvent.click(await screen.findByRole('button', { name: 'Compact chat' }));
+      expect(await screen.findByText(/The chat was not compacted/)).toBeTruthy();
+      const completions = () => fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/completions')).length;
+      const before = completions();
+      fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+      fireEvent.click(await screen.findByLabelText('Allow the tools to use the internet'));
+      fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+      const compact = screen.getByRole('button', { name: 'Compact chat' }) as HTMLButtonElement;
+      expect(compact.disabled).toBe(true);
+      fireEvent.click(compact);
+      expect(screen.getByText(/The chat was not compacted/)).toBeTruthy();
+      expect(completions()).toBe(before);
+      expect(within(screen.getByRole('log')).queryByRole('button', { name: 'Retry' })).toBeNull();
+    });
+
+    it('offers neither Retry nor Regenerate while an API chat is offline', async () => {
+      const user = (id: string, text: string) => ({ id, role: 'user', content: text, typed: text, attachmentNames: [], createdAt: 1 });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          activeId: 'err',
+          settings: { tools: false },
+          conversations: [
+            {
+              id: 'err',
+              title: 'Failed reply',
+              createdAt: 1,
+              updatedAt: 2,
+              model: 'api:gpt-4.1-mini',
+              effort: 'medium',
+              speed: 'balanced',
+              messages: [
+                user('u', 'hello'),
+                { id: 'a', role: 'assistant', content: '', reasoning: '', status: 'error', error: { code: null, message: 'down', status: 0 }, stats: null, createdAt: 1 },
+              ],
+            },
+            {
+              id: 'ask',
+              title: 'Open question',
+              createdAt: 1,
+              updatedAt: 1,
+              model: 'api:gpt-4.1-mini',
+              effort: 'medium',
+              speed: 'balanced',
+              messages: [user('u2', 'still waiting')],
+            },
+          ],
+        }),
+      );
+      mockFetch(
+        () => sseResponse([delta('ok'), FINISH, DONE]),
+        () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: 'qwen', context_length: 8192 },
+                { id: 'api:gpt-4.1-mini', context_length: 128000, kevin: { source: 'api' } },
+              ],
+            }),
+            { status: 200 },
+          ),
+      );
+      renderApp();
+      await screen.findByText('Could not reach the server.');
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: /^Open question/ }));
+      expect(await screen.findByText('still waiting')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Regenerate' })).toBeNull();
+    });
   });
 
   describe('compacting', () => {

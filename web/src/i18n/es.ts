@@ -176,6 +176,7 @@ export const es: Record<MessageKey, string> & Record<string, string> = {
   'chatModel.groupLocal': 'En esta máquina',
   'chatModel.groupApi': 'API',
   'chatModel.needInternet': 'Activa internet en Ajustes para usar un modelo de API.',
+  'chatModel.offlineApi': 'Elige un modelo en esta máquina',
 
   'compact.button': 'Compactar chat',
   'compact.group': 'Compactación',

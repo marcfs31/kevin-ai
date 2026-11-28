@@ -12,7 +12,9 @@
   are not buffered). When the browser goes away, the upstream connection is closed, which stops
   lm-serve's reply, even while it is still reading the prompt. When LM_API_BASE and LM_API_KEY are
   both set, GET /v1/models appends that API's models (ids prefixed api:) and a completion whose
-  model is one of those ids is sent there instead. Every other request stays on lm-serve.
+  model is one of those ids is sent there instead. LM_API_BASE is https, or http on loopback, so the
+  key is not sent in clear text. A completion for an API model is refused unless Origin's host matches
+  Host, or Origin is absent and Referer's host does. Every other request stays on lm-serve.
 - /tools/* goes to --tools-upstream (tools/chat_tools.py, default http://127.0.0.1:8081) the same
   way. A request whose Origin is not this server's own address is refused here, and Sec-Fetch-Site
   is passed on so that service can refuse a cross-site request too. LM_SERVE_API_KEY is for lm-serve only and is not sent there.
@@ -160,6 +162,31 @@ def is_api(path):
 def api_leaf(base, leaf):
     """Path under an API base whose own path is the prefix, for example /v1 + models."""
     return (base.path or "").rstrip("/") + "/" + leaf
+
+
+def api_base_url(api_base):
+    """LM_API_BASE as URL parts. https anywhere, or http on loopback, so the key stays encrypted."""
+    parts = urllib.parse.urlsplit(api_base)
+    host = parts.hostname or ""
+    if (parts.scheme == "https" and host) or (parts.scheme == "http" and is_loopback(host)):
+        return parts
+    raise ValueError(f"bad LM_API_BASE {api_base!r}")
+
+
+def posted_api_model(body):
+    """The api: model on a completion body, or None when the hop stays on lm-serve."""
+    if not body:
+        return None
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    model = payload.get("model")
+    if isinstance(model, str) and model.startswith(API_PREFIX):
+        return model
+    return None
 
 
 def api_model_rows(items):
@@ -434,8 +461,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def api_completion_body(self, body):
         """Rewritten POST bytes for the API, None to stay on lm-serve, or 'error' when 400 was sent.
 
-        A bare id containing '/' or '..', or an empty one, is refused before any connection.
-        An unknown api: id is refreshed once and then refused without posting the completion.
+        The bare id is a JSON field, not a URL path. An id that is an exact member of the last
+        fetched catalog is forwarded, including a namespaced id such as org/model. An empty id,
+        one containing '..', or one the catalog does not list is refused before the completion is posted.
         """
         if not body:
             return None
@@ -449,7 +477,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not isinstance(model, str) or not model.startswith(API_PREFIX):
             return None
         bare = model[len(API_PREFIX):]
-        if not bare or "/" in bare or ".." in bare:
+        if not bare or ".." in bare:
             self.send_unknown_api_model()
             return "error"
         ids = self.refresh_api_ids(force=False)
@@ -461,6 +489,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload["model"] = bare
         payload.pop("chat_template_kwargs", None)
         return json.dumps(payload).encode()
+
+    def api_completion_same_site(self):
+        """Origin's host must match Host. With no Origin, Referer's host must, or the post is refused."""
+        host = self.headers.get("Host") or ""
+        origin = self.headers.get("Origin")
+        compared = origin if origin else (self.headers.get("Referer") or "")
+        if not compared:
+            return False
+        return urllib.parse.urlsplit(compared).netloc == host
 
     def proxy(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -509,6 +546,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.proxy_merged_models()
                 return
             if self.command == "POST" and path == "/v1/chat/completions":
+                # The tool proxy's Origin check, for API completions only: another loopback origin must
+                # not spend the provider key. No Origin means a matching Referer, or the request is refused.
+                # This runs before the catalog refresh, so a refused post never connects to the API.
+                if posted_api_model(body) is not None and not self.api_completion_same_site():
+                    self.send_json_error(403, "forbidden", "cross-site request")
+                    return
                 routed = self.api_completion_body(body)
                 if routed == "error":
                     return
@@ -604,14 +647,12 @@ class Server(http.server.ThreadingHTTPServer):
         self.password = password
         self.api_key = api_key or None
         self.upstream_timeout = upstream_timeout
-        self.api_base = urllib.parse.urlsplit(api_base) if api_base else None
+        self.api_base = api_base_url(api_base) if api_base else None
         self.api_key_remote = api_key_remote or ""
         self.api_ids = set()          # bare ids, no "api:" prefix
         self.api_rows = []
         self.api_ids_at = 0.0
         self.api_lock = threading.Lock()
-        if self.api_base and (self.api_base.scheme not in ("http", "https") or not self.api_base.hostname):
-            raise ValueError(f"bad LM_API_BASE {api_base!r}")
         self.files = index_dist(self.dist)
         self.gzipped = {}        # (path, mtime, size) -> compressed bytes: dist is a few MB and changes only when a build is deployed
         super().__init__(addr, Handler)
