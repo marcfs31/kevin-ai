@@ -140,7 +140,9 @@ Tests: `python3 -m unittest discover -s tools -p 'test_chat_server.py'`.
 - **Model picker.** When `/v1/models` lists more than one model, each chat chooses its model
   (sent as `model`), with the context length the server reports for it. The context check,
   compaction and vision follow that choice. Ids starting with `api:` come from `LM_API_BASE`
-  through `chat_server.py`. The key is `LM_API_KEY`, or one saved from Settings (Tools and internet).
+  through `chat_server.py` and include the provider, so a saved chat stays on the provider it
+  was started with. The key is `LM_API_KEY`, or one saved from Settings on this machine
+  (Tools and internet). A server reached over the LAN keeps the environment key.
   The Settings selector offers OpenAI, Anthropic, xAI, Google Gemini, Mistral, Groq, DeepSeek,
   OpenRouter, or a custom address. This server keeps the key in memory until it restarts and does
   not store it in the browser. Those rows are hidden while the internet switch is off.

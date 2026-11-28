@@ -40,6 +40,7 @@ import argparse
 import chat_providers
 import base64
 import binascii
+import hashlib
 import hmac
 import http.client
 import http.server
@@ -202,18 +203,32 @@ def posted_api_model(body):
     return None
 
 
-def api_model_rows(items):
-    """(bare ids, picker rows) copied from an API /models data array. id gains the api: prefix."""
+def api_scope_for(provider, parts):
+    """A label for one provider configuration. Named providers use their id. A custom address uses a
+    short hash of that address, so two custom bases do not share model ids. The environment key is
+    `env`. None of these contain a colon, so the bare model id can."""
+    if provider in chat_providers.PROVIDERS:
+        return provider
+    if provider == "custom" and parts is not None:
+        ident = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path or "", "", ""))
+        return "c" + hashlib.sha256(ident.encode()).hexdigest()[:12]
+    if parts is not None:
+        return "env"
+    return ""
+
+
+def api_model_rows(items, scope):
+    """(bare ids, picker rows). The picker id is api:<scope>:<bare>, so a saved chat does not follow a provider switch."""
     ids = set()
     rows = []
     for item in items:
         if not isinstance(item, dict):
             continue
         bare = item.get("id")
-        if not isinstance(bare, str) or not bare:
+        if not isinstance(bare, str) or not bare or not scope:
             continue
         row = {key: value for key, value in item.items() if key != "id"}
-        row["id"] = API_PREFIX + bare
+        row["id"] = API_PREFIX + scope + ":" + bare
         kevin = row.get("kevin")
         kevin = dict(kevin) if isinstance(kevin, dict) else {}
         kevin["source"] = "api"
@@ -359,11 +374,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def fetch_api_models(self):
-        """The API's model rows, or None on a connect error, non-200, or bad JSON. The key stays in the header."""
-        base = self.server.api_base
+    def fetch_api_models(self, snap):
+        """The API's model rows for one snapshot, or None on a connect error, non-200, or bad JSON.
+        The key stays in the header. snap is (base, key, wire, scope), taken together."""
+        base, key, wire, scope = snap
+        if not base or not key or not scope:
+            return None
         headers = {"Host": base.netloc, "Accept": "application/json"}
-        headers.update(chat_providers.auth_headers(self.server.api_wire, self.server.api_key_remote))
+        headers.update(chat_providers.auth_headers(wire, key))
         got = self.read_upstream(base, "GET", api_leaf(base, "models"), None, headers, API_LIST_TIMEOUT_S)
         if got is None or got[0] != 200:
             return None
@@ -373,33 +391,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         if not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
             return None
-        return api_model_rows(doc["data"])
+        return api_model_rows(doc["data"], scope)
 
-    def refresh_api_list(self, force=False):
+    def refresh_api_list(self, force=False, snap=None):
         """Return (bare ids, listed, rows). On failure leave the previous set and return listed False.
 
-        Never raises. A failed refresh does not move api_ids_at when the old set is non-empty; when the
-        old set is empty, api_ids_at is set so a down API is not retried on every models poll inside the TTL.
+        snap is one (base, key, wire, scope). The result is stored only while the server still has that
+        same snapshot, so a provider change during the fetch cannot publish the other provider's rows
+        or send the new key to the old address. Never raises. A failed refresh does not move api_ids_at
+        when the old set is non-empty; when the old set is empty, api_ids_at is set so a down API is
+        not retried on every models poll inside the TTL.
         """
+        if snap is None:
+            snap = self.server.copy_api()
         now = time.monotonic()
         with self.server.api_lock:
-            if not force and self.server.api_ids_at and now - self.server.api_ids_at < API_LIST_TTL_S:
+            if (self.server.api_tuple() == snap and not force and self.server.api_ids_at
+                    and now - self.server.api_ids_at < API_LIST_TTL_S):
                 return set(self.server.api_ids), True, list(self.server.api_rows)
-        fetched = self.fetch_api_models()
+        fetched = self.fetch_api_models(snap)
         with self.server.api_lock:
+            current = self.server.api_tuple() == snap
             if fetched is None:
-                if not self.server.api_ids:
+                if current and not self.server.api_ids:
                     self.server.api_ids_at = time.monotonic()
-                return set(self.server.api_ids), False, []
+                if current:
+                    return set(self.server.api_ids), False, []
+                return set(), False, []
             ids, rows = fetched
-            self.server.api_ids = ids
-            self.server.api_rows = rows
-            self.server.api_ids_at = time.monotonic()
+            if current:
+                self.server.api_ids = ids
+                self.server.api_rows = rows
+                self.server.api_ids_at = time.monotonic()
             return set(ids), True, list(rows)
 
-    def refresh_api_ids(self, force=False):
+    def refresh_api_ids(self, force=False, snap=None):
         """The bare id set. On failure the previous set is left in place and returned. Never raises."""
-        ids, _listed, _rows = self.refresh_api_list(force)
+        ids, _listed, _rows = self.refresh_api_list(force, snap)
         return ids
 
     def send_unknown_api_model(self):
@@ -476,12 +504,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         local_rows.extend(extra)
         self.send_buffered(200, json.dumps(doc).encode(), "application/json", None)
 
-    def api_completion_body(self, body):
+    def api_completion_body(self, body, snap):
         """Rewritten POST bytes for the API, None to stay on lm-serve, or 'error' when 400 was sent.
 
-        The bare id is a JSON field, not a URL path. An id that is an exact member of the last
-        fetched catalog is forwarded, including a namespaced id such as org/model. An empty id,
-        one containing '..', or one the catalog does not list is refused before the completion is posted.
+        The bare id is a JSON field, not a URL path. The picker id is api:<scope>:<bare>. A chat saved
+        under another scope is refused, so it is not sent to the provider that is configured now.
+        An id that is an exact member of this snapshot's catalog is forwarded, including a namespaced
+        id such as org/model. An empty id, one containing '..', or one the catalog does not list is
+        refused before the completion is posted.
         """
         if not body:
             return None
@@ -494,13 +524,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         model = payload.get("model")
         if not isinstance(model, str) or not model.startswith(API_PREFIX):
             return None
-        bare = model[len(API_PREFIX):]
+        scope = snap[3]
+        prefix = API_PREFIX + scope + ":"
+        bare = model[len(prefix):] if scope and model.startswith(prefix) else ""
         if not bare or ".." in bare:
             self.send_unknown_api_model()
             return "error"
-        ids = self.refresh_api_ids(force=False)
+        ids = self.refresh_api_ids(force=False, snap=snap)
         if bare not in ids:
-            ids = self.refresh_api_ids(force=True)
+            ids = self.refresh_api_ids(force=True, snap=snap)
         if bare not in ids:
             self.send_unknown_api_model()
             return "error"
@@ -561,6 +593,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_json_error(403, "forbidden", "cross-site request")
                 return
             self.send_api_config()
+            return
+        host = urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
+        if not is_loopback(host):
+            # This server speaks plain HTTP. A key from the page is accepted only on loopback;
+            # a LAN host sets LM_API_KEY in the environment instead.
+            self.send_json_error(403, "key_local_only", "set the API key in the server environment")
             return
         if not self.api_completion_same_site():
             self.send_json_error(403, "forbidden", "cross-site request")
@@ -655,39 +693,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
         api_hop = False
         api_wire = "openai"
         api_extra = {}
-        if not tools and self.api_configured():
-            if self.command == "GET" and path == "/v1/models":
-                self.proxy_merged_models()
+        api_key_snap = ""
+        posted = posted_api_model(body) if (not tools and self.command == "POST" and path == "/v1/chat/completions") else None
+        if posted is not None:
+            # Another loopback origin must not spend the provider key. This runs before any connection.
+            if not self.api_completion_same_site():
+                self.send_json_error(403, "forbidden", "cross-site request")
                 return
-            if self.command == "POST" and path == "/v1/chat/completions":
-                # The tool proxy's Origin check, for API completions only: another loopback origin must
-                # not spend the provider key. No Origin means a matching Referer, or the request is refused.
-                # This runs before the catalog refresh, so a refused post never connects to the API.
-                if posted_api_model(body) is not None and not self.api_completion_same_site():
-                    self.send_json_error(403, "forbidden", "cross-site request")
-                    return
-                routed = self.api_completion_body(body)
-                if routed == "error":
-                    return
-                if isinstance(routed, bytes):
-                    try:
-                        payload = json.loads(routed)
-                    except (ValueError, UnicodeDecodeError):
-                        self.send_json_error(400, "bad_api_request", "the chat body is not JSON")
-                        return
-                    if not isinstance(payload, dict):
-                        self.send_json_error(400, "bad_api_request", "the chat body is not an object")
-                        return
-                    api_wire = self.server.api_wire
-                    try:
-                        leaf, api_extra, body = chat_providers.prepare_chat(api_wire, payload)
-                    except ValueError:
-                        self.send_json_error(400, "bad_api_request", "this chat cannot be sent to that provider")
-                        return
-                    up = self.server.api_base
-                    target = api_leaf(up, leaf)
-                    who = "the api"
-                    api_hop = True
+            # One snapshot for the address, the key, the wire and the scope. A Settings change
+            # during this request cannot pair the new key with the previous provider.
+            snap = self.server.copy_api()
+            if not snap[0] or not snap[1]:
+                self.send_json_error(400, "api_unconfigured", "no API key is set")
+                return
+            routed = self.api_completion_body(body, snap)
+            if not isinstance(routed, bytes):
+                if routed != "error":
+                    self.send_unknown_api_model()
+                return
+            try:
+                payload = json.loads(routed)
+            except (ValueError, UnicodeDecodeError):
+                self.send_json_error(400, "bad_api_request", "the chat body is not JSON")
+                return
+            if not isinstance(payload, dict):
+                self.send_json_error(400, "bad_api_request", "the chat body is not an object")
+                return
+            api_wire = snap[2]
+            api_key_snap = snap[1]
+            try:
+                leaf, api_extra, body = chat_providers.prepare_chat(api_wire, payload)
+            except ValueError:
+                self.send_json_error(400, "bad_api_request", "this chat cannot be sent to that provider")
+                return
+            up = snap[0]
+            target = api_leaf(up, leaf)
+            who = "the api"
+            api_hop = True
+        elif not tools and self.api_configured() and self.command == "GET" and path == "/v1/models":
+            self.proxy_merged_models()
+            return
 
         headers = {"Host": up.netloc}
         for name in ("Content-Type", "Accept") + (("Sec-Fetch-Site",) if tools else ()):
@@ -696,7 +741,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body is not None:
             headers["Content-Length"] = str(len(body))
         if api_hop:
-            headers.update(chat_providers.auth_headers(api_wire, self.server.api_key_remote))
+            headers.update(chat_providers.auth_headers(api_wire, api_key_snap))
             headers.update(api_extra)
         elif self.server.api_key and not tools:
             headers["Authorization"] = "Bearer " + self.server.api_key
@@ -815,6 +860,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.api_key_remote = api_key_remote or ""
         self.api_provider = "env" if self.api_base and self.api_key_remote else ""
         self.api_wire = "openai"
+        self.api_scope = api_scope_for("env", self.api_base) if self.api_base else ""
         self.api_ids = set()          # bare ids, no "api:" prefix
         self.api_rows = []
         self.api_ids_at = 0.0
@@ -822,6 +868,15 @@ class Server(http.server.ThreadingHTTPServer):
         self.files = index_dist(self.dist)
         self.gzipped = {}        # (path, mtime, size) -> compressed bytes: dist is a few MB and changes only when a build is deployed
         super().__init__(addr, Handler)
+
+    def api_tuple(self):
+        """(base, key, wire, scope). Caller holds api_lock."""
+        return (self.api_base, self.api_key_remote, self.api_wire, self.api_scope)
+
+    def copy_api(self):
+        """One consistent (base, key, wire, scope). The pieces are not read one by one."""
+        with self.api_lock:
+            return self.api_tuple()
 
     def apply_api_config(self, provider, key, base):
         """Replace the in-memory API key. An empty provider restores LM_API_BASE and LM_API_KEY.
@@ -831,11 +886,13 @@ class Server(http.server.ThreadingHTTPServer):
             remote = self.api_key_env
             chosen = "env" if parts and remote else ""
             wire = "openai"
+            scope = api_scope_for("env", parts) if parts and remote else ""
         elif provider == "custom":
             parts = api_base_url(base)
             remote = key
             chosen = "custom"
             wire = "openai"
+            scope = api_scope_for("custom", parts)
         elif provider in chat_providers.PROVIDERS:
             if base:
                 raise ValueError("base only for a custom address")
@@ -843,6 +900,7 @@ class Server(http.server.ThreadingHTTPServer):
             remote = key
             chosen = provider
             wire = chat_providers.wire_of(provider)
+            scope = api_scope_for(provider, parts)
         else:
             raise ValueError("unknown provider")
         with self.api_lock:
@@ -850,6 +908,7 @@ class Server(http.server.ThreadingHTTPServer):
             self.api_key_remote = remote
             self.api_provider = chosen
             self.api_wire = wire
+            self.api_scope = scope
             self.api_ids = set()
             self.api_rows = []
             self.api_ids_at = 0.0

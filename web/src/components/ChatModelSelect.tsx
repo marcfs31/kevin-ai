@@ -16,7 +16,7 @@ export function ChatModelSelect({ models, value, disabled, onChange, placeholder
   const local = models.filter((m) => m.source !== 'api');
   const api = models.filter((m) => m.source === 'api');
   const option = (m: ModelEntry) => {
-    const name = m.source === 'api' ? m.id.replace(/^api:/, '') : m.id;
+    const name = m.source === 'api' ? m.id.replace(/^api:(?:[^:]+:)?/, '') : m.id;
     return (
       <option key={m.id} value={m.id}>
         {m.contextLength === null ? t('chatModel.optionNoContext', { model: name }) : t('chatModel.option', { model: name, n: m.contextLength })}
