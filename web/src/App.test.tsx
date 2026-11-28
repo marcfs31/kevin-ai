@@ -954,6 +954,66 @@ describe('App', () => {
       expect(bodyOf(fetchMock, 1).model).toBe('api:gpt-4.1-mini');
     });
 
+    it('lets a chat saved on a delisted API model switch to the only local model while internet is on', async () => {
+      const fetchMock = mockFetch(
+        () => sseResponse([delta('ok'), FINISH, DONE]),
+        () => new Response(JSON.stringify({ data: [{ id: 'qwen', context_length: 8192 }] }), { status: 200 }),
+      );
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          activeId: 'c',
+          settings: { tools: false, internet: { on: true, searchUrl: 'http://127.0.0.1:8888' } },
+          conversations: [{ id: 'c', title: 'API chat', createdAt: 1, updatedAt: 1, model: 'api:gpt-4.1-mini', effort: 'medium', speed: 'balanced', messages: [] }],
+        }),
+      );
+      renderApp();
+      await screen.findByText('Model: qwen');
+      expect(screen.getByText('Internet on')).toBeTruthy();
+      const select = (await screen.findByLabelText('Model for this chat')) as HTMLSelectElement;
+      expect(select.value).toBe('');
+      expect([...select.options].some((o) => o.value === 'qwen')).toBe(true);
+      expect([...select.options].some((o) => o.textContent === 'This API model is unavailable')).toBe(true);
+      fireEvent.change(select, { target: { value: 'qwen' } });
+      await act(async () => undefined);
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}').conversations[0].model).toBe('qwen');
+      typeAndSend('after');
+      await waitFor(() => expect(fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/completions'))).toHaveLength(1));
+      expect(bodyOf(fetchMock, 0).model).toBe('qwen');
+    });
+
+    it('does not show the first local model as selected when a saved API model has left a longer catalog', async () => {
+      mockFetch(
+        () => sseResponse([delta('ok'), FINISH, DONE]),
+        () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: 'qwen', context_length: 8192 },
+                { id: 'llama', context_length: 8192 },
+              ],
+            }),
+            { status: 200 },
+          ),
+      );
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          activeId: 'c',
+          settings: { tools: false, internet: { on: true, searchUrl: 'http://127.0.0.1:8888' } },
+          conversations: [{ id: 'c', title: 'API chat', createdAt: 1, updatedAt: 1, model: 'api:gpt-4.1-mini', effort: 'medium', speed: 'balanced', messages: [] }],
+        }),
+      );
+      renderApp();
+      await screen.findByText('Model: qwen');
+      const select = (await screen.findByLabelText('Model for this chat')) as HTMLSelectElement;
+      expect(select.value).toBe('');
+      expect(select.value).not.toBe('qwen');
+      expect([...select.options].some((o) => o.textContent === 'This API model is unavailable')).toBe(true);
+    });
+
     it('still offers the local model when internet is off and the saved model is an API id', async () => {
       mockFetch(
         () => sseResponse([delta('ok'), FINISH, DONE]),

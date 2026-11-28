@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows
 - A chat saved on an API model that the catalog no longer lists keeps that id on the request, including when the chat is compacted, so the reply is not sent to the local model.
 - A provider model id with a slash, such as `org/model`, is forwarded when the catalog lists that id.
 - With the internet off, a chat saved on an API model can still switch to a model on this machine. Compact, Retry and Regenerate stay off, and Compact does not clear an existing failure while the chat is blocked.
+- With the internet on, a chat saved on an API model the catalog no longer lists can switch to a model on this machine. The picker shows a placeholder until that choice, and sends keep the saved id until then.
 - `LM_API_BASE` must be https unless the host is loopback, so the API key is not sent in clear text.
 - A completion for an API model is refused unless the page's Origin matches this server, or Origin is absent and Referer does. A completion for a local model is unchanged.
 

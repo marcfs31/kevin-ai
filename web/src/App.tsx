@@ -207,13 +207,13 @@ function Chat({ state, setState, storage, notice }: {
     serverInfo ? { ...serverInfo, models: shownModels.length ? shownModels : serverInfo.models } : null,
     modelId,
   );
-  // A saved API id missing from the catalog stays on the request. Falling back, or omitting the
-  // field when one local model remains, would run that chat on the local model.
+  // A saved API id missing from the catalog stays on the request until the user picks a listed
+  // model. Omitting the field, or sending the first local id, would run that chat on the local model.
   const apiChoice = modelId?.startsWith('api:') ? modelId : null;
   const apiInCatalog = Boolean(apiChoice && serverInfo?.models.some((m) => m.id === apiChoice));
-  const requestModel = apiChoice && !apiInCatalog ? apiChoice : shownModels.length > 1 ? (requestInfo?.model ?? null) : null;
   const savedInShown = shownModels.some((m) => m.id === modelId);
-  const offerLocalEscape = Boolean(apiChoice && !internetOn && shownModels.length > 0 && !savedInShown);
+  const missingSavedApi = Boolean(apiChoice && !savedInShown && shownModels.length > 0);
+  const requestModel = apiChoice && !apiInCatalog ? apiChoice : savedInShown ? modelId : shownModels.length > 1 ? (requestInfo?.model ?? null) : null;
 
   const fetchInfo = useCallback((signal?: AbortSignal) => {
     fetchServerInfo(signal).then(
@@ -555,11 +555,11 @@ function Chat({ state, setState, storage, notice }: {
             serverLine && <span className="server-msg">{serverLine}</span>
           )}
           {server.kind === 'error' && <ModelCtxPicker modelName={null} contextLength={null} busy={busy} onStarted={onServeStarted} />}
-          {(shownModels.length > 1 || offerLocalEscape) && (
+          {(shownModels.length > 1 || missingSavedApi) && (
             <ChatModelSelect
               models={shownModels}
-              value={savedInShown ? (modelId ?? '') : offerLocalEscape ? '' : (shownModels[0]?.id ?? '')}
-              placeholder={offerLocalEscape ? t('chatModel.offlineApi') : undefined}
+              value={savedInShown ? (modelId ?? '') : missingSavedApi ? '' : (shownModels[0]?.id ?? '')}
+              placeholder={missingSavedApi ? t(internetOn ? 'chatModel.missingApi' : 'chatModel.offlineApi') : undefined}
               disabled={busy}
               onChange={(id) => (active ? updateConv(active.id, (c) => ({ ...c, model: id })) : setDraftModel(id))}
             />
