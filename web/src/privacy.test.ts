@@ -37,6 +37,8 @@ describe('privacy', () => {
         expect(calls).toHaveLength(1);
         expect(f.text.match(/send\('([^']+)'/g)).toEqual([
           "send('/v1/models'",
+          "send('/control/api'",
+          "send('/control/api'",
           "send('/control/serve'",
           "send('/v1/chat/reset'",
           "send('/v1/chat/completions'",
