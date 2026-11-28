@@ -11,6 +11,13 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - The chat model picker lists models from one OpenAI-compatible API (`LM_API_BASE`, `LM_API_KEY` on `chat_server.py`) after the local model. A chat that picks one is sent there. The key stays on the proxy. API rows are hidden while the internet switch is off.
 
+### Fixed
+- A chat saved on an API model that the catalog no longer lists keeps that id on the request, including when the chat is compacted, so the reply is not sent to the local model.
+- A provider model id with a slash, such as `org/model`, is forwarded when the catalog lists that id.
+- With the internet off, a chat saved on an API model can still switch to a model on this machine. Compact, Retry and Regenerate stay off, and Compact does not clear an existing failure while the chat is blocked.
+- `LM_API_BASE` must be https unless the host is loopback, so the API key is not sent in clear text.
+- A completion for an API model is refused unless the page's Origin matches this server, or Origin is absent and Referer does. A completion for a local model is unchanged.
+
 ## [1.0.10] - 2026-11-26
 
 ### Fixed
