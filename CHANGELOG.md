@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.11] - 2026-11-28
+
+### Added
+- The chat model picker lists models from one OpenAI-compatible API (`LM_API_BASE`, `LM_API_KEY` on `chat_server.py`) after the local model. A chat that picks one is sent there. The key stays on the proxy. API rows are hidden while the internet switch is off.
+
 ## [1.0.10] - 2026-11-26
 
 ### Fixed
