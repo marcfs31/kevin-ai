@@ -14,7 +14,8 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - A completion whose model id starts with `api:` is refused when no API key is set, so it is not answered by the local model.
 - A picker id is `api:` plus the provider and the model. A chat saved on one provider is refused after a switch, until a model from the new list is chosen.
-- The page can set an API key only from this machine. A server reached over the LAN keeps using `LM_API_KEY`.
+- The page can set an API key only from this machine. It does not send the key when the page was opened over the LAN. The server accepts that post only from a loopback connection, not because the Host header says so. A server reached over the LAN keeps using `LM_API_KEY`.
+- A chat saved on an environment API stays on that address. A different `LM_API_BASE` does not accept it. A trailing slash on a custom or environment address does not start a new set of chats.
 - One request uses one snapshot of the address and the key, so a provider change while it is in flight cannot send the new key to the previous provider.
 - An Anthropic turn that must not call a tool still sends the tool definitions, with tool choice set to none, so a history that already used a tool can finish.
 - Removing the key from Settings reloads the model list and leaves the internet switch as it was.

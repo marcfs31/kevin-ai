@@ -125,6 +125,23 @@ def is_loopback(host):
         return False
 
 
+def peer_is_loopback(client_address):
+    """True when the TCP peer is this machine. The Host header is not consulted: a LAN client
+    can set it to 127.0.0.1. An IPv4 address mapped into IPv6 is unwrapped first."""
+    if not client_address:
+        return False
+    host = client_address[0] or ""
+    if host.startswith("::ffff:"):
+        mapped = host[len("::ffff:"):]
+        try:
+            ipaddress.ip_address(mapped)
+        except ValueError:
+            mapped = ""
+        if mapped:
+            host = mapped
+    return is_loopback(host)
+
+
 def check_config(host, env):
     """The password for a non-loopback host; exits with a message when it is missing."""
     password = env.get("CHAT_PASSWORD", "")
@@ -203,18 +220,25 @@ def posted_api_model(body):
     return None
 
 
+def api_scope_ident(parts):
+    """The address that names one API. A trailing slash is ignored, and the key is not included,
+    so replacing the key keeps the chats saved for that address."""
+    path = (parts.path or "").rstrip("/")
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
 def api_scope_for(provider, parts):
-    """A label for one provider configuration. Named providers use their id. A custom address uses a
-    short hash of that address, so two custom bases do not share model ids. The environment key is
-    `env`. None of these contain a colon, so the bare model id can."""
+    """A label for one provider configuration. Named providers use their id. A custom address and
+    an environment address each use a short hash of that address, so two bases do not share model
+    ids. None of these contain a colon, so the bare model id can."""
     if provider in chat_providers.PROVIDERS:
         return provider
-    if provider == "custom" and parts is not None:
-        ident = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path or "", "", ""))
-        return "c" + hashlib.sha256(ident.encode()).hexdigest()[:12]
-    if parts is not None:
-        return "env"
-    return ""
+    if parts is None:
+        return ""
+    digest = hashlib.sha256(api_scope_ident(parts).encode()).hexdigest()[:12]
+    if provider == "custom":
+        return "c" + digest
+    return "e" + digest
 
 
 def api_model_rows(items, scope):
@@ -594,10 +618,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self.send_api_config()
             return
-        host = urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
-        if not is_loopback(host):
-            # This server speaks plain HTTP. A key from the page is accepted only on loopback;
-            # a LAN host sets LM_API_KEY in the environment instead.
+        if not peer_is_loopback(self.client_address):
+            # This server speaks plain HTTP. A key from the page is accepted only from a loopback
+            # connection. The Host header is not enough: a LAN client can set it to 127.0.0.1.
+            # A LAN host sets LM_API_KEY in the environment instead.
             self.send_json_error(403, "key_local_only", "set the API key in the server environment")
             return
         if not self.api_completion_same_site():

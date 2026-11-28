@@ -593,7 +593,7 @@ class ApiModelsTest(ProxyTest):
         resp, data = self.request("GET", "/v1/models")
         self.assertEqual(resp.status, 200)
         ids = [m["id"] for m in json.loads(data)["data"]]
-        self.assertEqual(ids, ["fake", "api:env:gpt-4.1-mini"])
+        self.assertEqual(ids, ["fake", self.api_id("gpt-4.1-mini")])
         api_row = json.loads(data)["data"][1]
         self.assertEqual(api_row["kevin"]["source"], "api")
         self.assertEqual(api_row["context_length"], 128000)
@@ -603,7 +603,7 @@ class ApiModelsTest(ProxyTest):
         self.api.models = [{"id": "gpt-4.1-mini"}]
         self.request("GET", "/v1/models")  # fill the allowlist
         body = json.dumps({
-            "model": "api:env:gpt-4.1-mini",
+            "model": self.api_id("gpt-4.1-mini"),
             "messages": [{"role": "user", "content": "hi"}],
             "stream": True,
             "chat_template_kwargs": {"enable_thinking": True},
@@ -630,7 +630,7 @@ class ApiModelsTest(ProxyTest):
     def test_an_unlisted_api_id_is_refused_and_not_forwarded(self):
         self.api.models = [{"id": "gpt-4.1-mini"}]
         self.request("GET", "/v1/models")
-        body = json.dumps({"model": "api:env:not-a-model", "messages": []}).encode()
+        body = json.dumps({"model": self.api_id("not-a-model"), "messages": []}).encode()
         resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
         self.assertEqual(resp.status, 400)
         self.assertEqual(json.loads(data)["error"]["code"], "unknown_api_model")
@@ -639,7 +639,7 @@ class ApiModelsTest(ProxyTest):
 
     def test_a_path_shaped_api_id_is_refused_without_calling_the_api(self):
         before = len(self.api.requests)
-        for model in ("api:env:../gpt-4.1-mini", "api:env:org/../model"):
+        for model in (self.api_id("../gpt-4.1-mini"), self.api_id("org/../model")):
             body = json.dumps({"model": model, "messages": []}).encode()
             resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
             self.assertEqual(resp.status, 400, model)
@@ -656,6 +656,9 @@ class ApiModelsTest(ProxyTest):
         self.assertEqual([m["id"] for m in json.loads(data)["data"]], ["fake"])
         self.assertNotIn(b"test-api-key", data)
 
+    def api_id(self, bare):
+        return "api:%s:%s" % (self.proxy.api_scope, bare)
+
     def page_headers(self, **extra):
         host = "127.0.0.1:%d" % self.port
         headers = {"Content-Type": "application/json", "Origin": "http://%s" % host}
@@ -666,15 +669,15 @@ class ApiModelsTest(ProxyTest):
         self.api.models = [{"id": "org/model"}]
         resp, data = self.request("GET", "/v1/models")
         self.assertEqual(resp.status, 200)
-        self.assertIn("api:env:org/model", [m["id"] for m in json.loads(data)["data"]])
-        body = json.dumps({"model": "api:env:org/model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+        self.assertIn(self.api_id("org/model"), [m["id"] for m in json.loads(data)["data"]])
+        body = json.dumps({"model": self.api_id("org/model"), "messages": [{"role": "user", "content": "hi"}]}).encode()
         resp, _ = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
         self.assertEqual(resp.status, 200)
         posted = [r for r in self.api.requests if r[0] == "POST"]
         self.assertEqual(len(posted), 1)
         self.assertEqual(json.loads(posted[0][3])["model"], "org/model")
         before_posts = len(posted)
-        body = json.dumps({"model": "api:env:org/other", "messages": []}).encode()
+        body = json.dumps({"model": self.api_id("org/other"), "messages": []}).encode()
         resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
         self.assertEqual(resp.status, 400)
         self.assertEqual(json.loads(data)["error"]["code"], "unknown_api_model")
@@ -683,7 +686,7 @@ class ApiModelsTest(ProxyTest):
     def test_a_foreign_origin_does_not_reach_the_api_and_a_matching_one_does(self):
         self.api.models = [{"id": "gpt-4.1-mini"}]
         self.request("GET", "/v1/models")
-        body = json.dumps({"model": "api:env:gpt-4.1-mini", "messages": []}).encode()
+        body = json.dumps({"model": self.api_id("gpt-4.1-mini"), "messages": []}).encode()
         before = len(self.api.requests)
         resp, data = self.request(
             "POST", "/v1/chat/completions", body=body,
@@ -722,7 +725,7 @@ class ApiModelsTest(ProxyTest):
         self.assertEqual(len(self.api.requests), before)
         self.assertNotIn(b"test-api-key", data)
         ids = [m["id"] for m in json.loads(data)["data"]]
-        self.assertNotIn("api:env:gpt-4.1-mini", ids)
+        self.assertNotIn(self.api_id("gpt-4.1-mini"), ids)
 
     def test_a_base_with_a_password_is_refused_without_echoing_it(self):
         with self.assertRaises(ValueError) as caught:
@@ -748,7 +751,7 @@ class ApiModelsTest(ProxyTest):
             b'data: {"type":"message_stop"}\n\n'
         )
         body = json.dumps({
-            "model": "api:env:claude-test",
+            "model": self.api_id("claude-test"),
             "messages": [{"role": "user", "content": "hi"}],
             "stream": True,
             "chat_template_kwargs": {"enable_thinking": True},
@@ -779,9 +782,10 @@ class ApiModelsTest(ProxyTest):
         self.api.models = [{"id": "gpt-4.1-mini"}]
         self.request("GET", "/v1/models")
         before = len(self.api.requests)
+        saved = self.api_id("gpt-4.1-mini")
         with self.proxy.api_lock:
             self.proxy.api_scope = "openai"
-        for model in ("api:env:gpt-4.1-mini", "api:gpt-4.1-mini"):
+        for model in (saved, "api:gpt-4.1-mini"):
             body = json.dumps({"model": model, "messages": []}).encode()
             resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
             self.assertEqual(resp.status, 400, model)
@@ -792,7 +796,7 @@ class ApiModelsTest(ProxyTest):
         hold = threading.Event()
         self.api.hold_models = hold
         self.api.models = [{"id": "gpt-4.1-mini"}]
-        body = json.dumps({"model": "api:env:gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}).encode()
+        body = json.dumps({"model": self.api_id("gpt-4.1-mini"), "messages": [{"role": "user", "content": "hi"}]}).encode()
         result = {}
 
         def run():
@@ -822,6 +826,37 @@ class ApiModelsTest(ProxyTest):
         self.assertEqual(sent_headers.get("authorization"), "Bearer test-api-key")
         gets = [r for r in self.api.requests if r[0] == "GET"]
         self.assertEqual(gets[0][2].get("Authorization"), "Bearer test-api-key")
+
+    def test_two_environment_addresses_do_not_share_saved_chats(self):
+        one = chat_server.api_base_url("http://127.0.0.1:9/v1")
+        two = chat_server.api_base_url("http://127.0.0.1:10/v1")
+        slash = chat_server.api_base_url("http://127.0.0.1:9/v1/")
+        scope_one = chat_server.api_scope_for("env", one)
+        self.assertEqual(scope_one, chat_server.api_scope_for("env", slash))
+        self.assertNotEqual(scope_one, chat_server.api_scope_for("env", two))
+        self.assertNotEqual(scope_one, "env")
+        self.assertNotIn(":", scope_one)
+        self.assertTrue(scope_one.startswith("e"))
+        custom = chat_server.api_scope_for("custom", one)
+        self.assertEqual(custom, chat_server.api_scope_for("custom", slash))
+        self.assertTrue(custom.startswith("c"))
+        self.assertNotEqual(custom, scope_one)
+        self.api.models = [{"id": "gpt-4.1-mini"}]
+        self.request("GET", "/v1/models")
+        self.assertEqual(self.proxy.api_scope, chat_server.api_scope_for("env", self.proxy.api_base))
+        before = len([r for r in self.api.requests if r[0] == "POST"])
+        body = json.dumps({"model": "api:%s:gpt-4.1-mini" % chat_server.api_scope_for("env", two), "messages": []}).encode()
+        resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(json.loads(data)["error"]["code"], "unknown_api_model")
+        self.assertEqual(len([r for r in self.api.requests if r[0] == "POST"]), before)
+
+    def test_replacing_the_environment_key_keeps_the_scope(self):
+        scope = self.proxy.api_scope
+        self.proxy.api_key_env = "rotated-key"
+        self.proxy.apply_api_config("", "", "")
+        self.assertEqual(self.proxy.api_scope, scope)
+        self.assertEqual(self.proxy.api_key_remote, "rotated-key")
 
 
 class ApiKeyControlTest(ProxyTest):
@@ -940,7 +975,44 @@ class ApiKeyControlTest(ProxyTest):
             api.shutdown()
             api.server_close()
 
-    def test_a_key_posted_from_a_lan_host_is_refused(self):
+    def test_a_trailing_slash_does_not_change_a_custom_scope(self):
+        resp, _ = self.post_key({"provider": "custom", "key": "k", "base": "http://127.0.0.1:9/v1"})
+        self.assertEqual(resp.status, 200)
+        scope = self.proxy.api_scope
+        resp, _ = self.post_key({"provider": "custom", "key": "k2", "base": "http://127.0.0.1:9/v1/"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.proxy.api_scope, scope)
+        self.assertEqual(self.proxy.api_key_remote, "k2")
+
+    def test_the_peer_address_decides_loopback_not_the_host_header(self):
+        self.assertTrue(chat_server.peer_is_loopback(("127.0.0.1", 1)))
+        self.assertTrue(chat_server.peer_is_loopback(("::1", 1, 0, 0)))
+        self.assertTrue(chat_server.peer_is_loopback(("::ffff:127.0.0.1", 1)))
+        self.assertFalse(chat_server.peer_is_loopback(("192.0.2.10", 1)))
+        self.assertFalse(chat_server.peer_is_loopback(("::ffff:192.0.2.10", 1)))
+        self.assertFalse(chat_server.peer_is_loopback(()))
+        self.assertFalse(chat_server.peer_is_loopback(None))
+
+    def test_a_remote_peer_cannot_set_the_key_by_naming_a_loopback_host(self):
+        self.proxy.password = "pw"
+        token = base64.b64encode(b"any:pw").decode()
+        host = "127.0.0.1:%d" % self.port
+        with mock.patch("chat_server.peer_is_loopback", return_value=False):
+            resp, data = self.post_key(
+                {"provider": "openai", "key": "page-secret", "base": ""},
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Basic " + token,
+                    "Host": host,
+                    "Origin": "http://%s" % host,
+                },
+            )
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(json.loads(data)["error"]["code"], "key_local_only")
+        self.assertNotIn(b"page-secret", data)
+        self.assertEqual(self.proxy.api_key_remote, "")
+
+    def test_a_loopback_peer_can_set_the_key_when_the_host_header_is_not(self):
         self.proxy.password = "pw"
         token = base64.b64encode(b"any:pw").decode()
         resp, data = self.post_key(
@@ -952,16 +1024,9 @@ class ApiKeyControlTest(ProxyTest):
                 "Origin": "http://192.0.2.10",
             },
         )
-        self.assertEqual(resp.status, 403)
-        self.assertEqual(json.loads(data)["error"]["code"], "key_local_only")
-        self.assertNotIn(b"page-secret", data)
-        self.assertEqual(self.proxy.api_key_remote, "")
-        resp, data = self.request(
-            "GET", "/control/api",
-            headers={"Authorization": "Basic " + token, "Host": "192.0.2.10"},
-        )
         self.assertEqual(resp.status, 200)
-        self.assertEqual(json.loads(data)["configured"], False)
+        self.assertEqual(self.proxy.api_key_remote, "page-secret")
+        self.assertNotIn(b"page-secret", data)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,12 @@ function isProvider(value: string): value is ProviderId {
   return (PROVIDERS as readonly string[]).includes(value);
 }
 
+/** True for a page opened on this machine. A LAN hostname must not be sent a key. */
+export function pageHostIsLoopback(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '');
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
 /** https anywhere, or http on loopback. The address is the user's, not one named in this file. */
 function usableBase(base: string): boolean {
   try {
@@ -57,6 +63,10 @@ export function ApiKeyControl({ onSaved, onCleared }: { onSaved: () => void; onC
   const save = async () => {
     setError(null);
     setNote(null);
+    if (!pageHostIsLoopback(window.location.hostname)) {
+      setError(t('error.key_local_only'));
+      return;
+    }
     if (!isProvider(provider)) return;
     if (!secret) {
       setError(t('apiKey.needKey'));
@@ -85,9 +95,13 @@ export function ApiKeyControl({ onSaved, onCleared }: { onSaved: () => void; onC
   };
 
   const remove = async () => {
-    setBusy(true);
     setError(null);
     setNote(null);
+    if (!pageHostIsLoopback(window.location.hostname)) {
+      setError(t('error.key_local_only'));
+      return;
+    }
+    setBusy(true);
     try {
       const next = await saveApiKey({ provider: '', key: '' });
       setSecret('');
