@@ -10,7 +10,7 @@ describe('parseModels', () => {
   it('treats a server without capabilities as vision unknown', () => {
     expect(parseModels({ data: [{ id: 'm' }] })).toEqual({
       model: 'm', contextLength: null, vision: 'unknown', maxPixels: null, pixelsPerToken: null, tokensPerImage: null,
-      models: [{ id: 'm', contextLength: null, vision: 'unknown', maxPixels: null, pixelsPerToken: null, tokensPerImage: null }],
+      models: [{ id: 'm', contextLength: null, vision: 'unknown', maxPixels: null, pixelsPerToken: null, tokensPerImage: null, source: 'local' }],
     });
   });
 
@@ -62,6 +62,34 @@ describe('model list', () => {
     expect(infoForModel(two, 'gone')).toMatchObject({ model: 'qwen', contextLength: 8192 });
     expect(infoForModel(two, null)?.model).toBe('qwen');
     expect(infoForModel(null, 'rabbit')).toBeNull();
+  });
+
+  it('marks api: ids as API models and everything else as local', () => {
+    const info = parseModels({
+      data: [
+        { id: 'qwen', context_length: 8192 },
+        { id: 'api:gpt-4.1-mini', context_length: 128000, kevin: { source: 'api' } },
+      ],
+    });
+    expect(info?.models.map((m) => [m.id, m.source, m.contextLength])).toEqual([
+      ['qwen', 'local', 8192],
+      ['api:gpt-4.1-mini', 'api', 128000],
+    ]);
+  });
+
+  it('marks an id as API from the prefix or from kevin.source, and leaves the rest local', () => {
+    const info = parseModels({
+      data: [
+        { id: 'api:gpt-4.1' },
+        { id: 'remote-model', kevin: { source: 'api' } },
+        { id: 'qwen', kevin: { source: 'local' } },
+      ],
+    });
+    expect(info?.models.map((m) => [m.id, m.source])).toEqual([
+      ['api:gpt-4.1', 'api'],
+      ['remote-model', 'api'],
+      ['qwen', 'local'],
+    ]);
   });
 });
 

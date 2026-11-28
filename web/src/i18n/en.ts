@@ -170,6 +170,9 @@ export const en = {
   'chatModel.label': 'Model for this chat',
   'chatModel.option': '{model} · {n} tokens of context',
   'chatModel.optionNoContext': '{model} · context size not reported',
+  'chatModel.groupLocal': 'On this machine',
+  'chatModel.groupApi': 'API',
+  'chatModel.needInternet': 'Turn on internet in Settings to use an API model.',
 
   'compact.button': 'Compact chat',
   'compact.group': 'Compacting',

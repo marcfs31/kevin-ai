@@ -35,6 +35,11 @@ import {
 
 type ServerState = { kind: 'loading' } | { kind: 'ok'; info: ServerInfo } | { kind: 'error'; error: ApiError };
 
+/** API rows leave the machine, so the picker drops them while the internet switch is off. */
+function visibleModels(models: ServerInfo['models'], internetOn: boolean): ServerInfo['models'] {
+  return internetOn ? models : models.filter((m) => m.source !== 'api');
+}
+
 interface Live {
   convId: string;
   message: AssistantMessage;
@@ -168,6 +173,8 @@ function Chat({ state, setState, storage, notice }: {
   // The model is per conversation; before the first message it is the pick for the next new one.
   const [draftModel, setDraftModel] = useState<string | null>(null);
   const modelId = active ? active.model : draftModel;
+  // A saved API id stays put while the switch is off; the send path refuses it instead of falling back.
+  const apiBlocked = Boolean(modelId?.startsWith('api:') && !internetOn);
   // Effort and speed are per chat like the model; before the first message they are the pick for the next new chat.
   const [draftEffort, setDraftEffort] = useState<Effort>(DEFAULT_EFFORT);
   const [draftSpeed, setDraftSpeed] = useState<Speed>(DEFAULT_SPEED);
@@ -194,8 +201,13 @@ function Chat({ state, setState, storage, notice }: {
   const workflow = active ? active.workflow : draftWorkflow;  const speed = active ? active.speed : draftSpeed;
   const modes = resolveModes(effort, speed, state.settings);
   // Context window and vision follow the model chosen, so everything below reads `info`.
+  const shownModels = serverInfo ? visibleModels(serverInfo.models, internetOn) : [];
   const info = infoForModel(serverInfo, modelId);
-  const requestModel = serverInfo && serverInfo.models.length > 1 ? (info?.model ?? null) : null;
+  const requestInfo = infoForModel(
+    serverInfo ? { ...serverInfo, models: shownModels.length ? shownModels : serverInfo.models } : null,
+    modelId,
+  );
+  const requestModel = shownModels.length > 1 ? (requestInfo?.model ?? null) : null;
 
   const fetchInfo = useCallback((signal?: AbortSignal) => {
     fetchServerInfo(signal).then(
@@ -263,6 +275,7 @@ function Chat({ state, setState, storage, notice }: {
   // Asks the model for a summary of the plan's span and inserts it. Returns the new history, or
   // null when it failed or was stopped: then nothing changed and every message is still sent.
   const compact = async (convId: string, history: Message[], plan: Plan, auto: boolean, signal: AbortSignal): Promise<Message[] | null> => {
+    if (apiBlocked) return null;
     setCompacting(true);
     let text = '';
     try {
@@ -306,6 +319,7 @@ function Chat({ state, setState, storage, notice }: {
   // Returns the chat as it stands when the run ends: the history it started from plus every
   // message it committed (a reply that was stopped included), which is what a redirect continues from.
   const run = async (convId: string, prior: Message[], history: Message[], newTokens: number): Promise<Message[]> => {
+    if (apiBlocked) return prior;
     const controller = new AbortController();
     controllerRef.current = controller;
     setBusy(true);
@@ -366,7 +380,7 @@ function Chat({ state, setState, storage, notice }: {
   const failedLast = active?.messages[active.messages.length - 1];
   const canRetry = !busy && failedLast?.role === 'assistant' && failedLast.status === 'error';
   const retry = () => {
-    if (controllerRef.current || !active || !canRetry || failedLast?.role !== 'assistant') return;
+    if (controllerRef.current || !active || !canRetry || failedLast?.role !== 'assistant' || apiBlocked) return;
     const prior = active.messages.slice(0, -1);
     stickRef.current = true;
     updateConv(active.id, (c) => ({ ...c, updatedAt: Date.now(), messages: c.messages.filter((m) => m.id !== failedLast.id) }));
@@ -376,7 +390,7 @@ function Chat({ state, setState, storage, notice }: {
   // After deleting a reply, the chat can end on a user message: regenerate asks again from there.
   const canRegenerate = !busy && failedLast?.role === 'user';
   const regenerate = () => {
-    if (controllerRef.current || !active || !canRegenerate) return;
+    if (controllerRef.current || !active || !canRegenerate || apiBlocked) return;
     stickRef.current = true;
     void startRun(active.id, active.messages, active.messages, 0);
   };
@@ -409,7 +423,7 @@ function Chat({ state, setState, storage, notice }: {
   };
 
   const send = async (typed: string, attachments: Attachment[], target: Conversation | null = active) => {
-    if (controllerRef.current) return;
+    if (controllerRef.current || apiBlocked) return;
     stickRef.current = true;
     const now = Date.now();
     const note = workflowNote(target ? target.workflow : draftWorkflow, (target?.messages ?? []).map((m) => (m.role === 'user' ? m.note : undefined)));
@@ -438,6 +452,7 @@ function Chat({ state, setState, storage, notice }: {
   // (saved as a stopped reply) and is sent next, so the model carries on from there.
   const [redirecting, setRedirecting] = useState(false);
   const redirectNow = async (typed: string, attachments: Attachment[]) => {
+    if (apiBlocked) return;
     const pending = runRef.current;
     if (!controllerRef.current || !active || runConv !== active.id || !pending || redirecting) return;
     const conv = active;
@@ -534,10 +549,10 @@ function Chat({ state, setState, storage, notice }: {
             serverLine && <span className="server-msg">{serverLine}</span>
           )}
           {server.kind === 'error' && <ModelCtxPicker modelName={null} contextLength={null} busy={busy} onStarted={onServeStarted} />}
-          {serverInfo && serverInfo.models.length > 1 && (
+          {shownModels.length > 1 && (
             <ChatModelSelect
-              models={serverInfo.models}
-              value={info?.model ?? ''}
+              models={shownModels}
+              value={shownModels.some((m) => m.id === (info?.model ?? '')) ? (info?.model ?? '') : (shownModels[0]?.id ?? '')}
               disabled={busy}
               onChange={(id) => (active ? updateConv(active.id, (c) => ({ ...c, model: id })) : setDraftModel(id))}
             />
@@ -733,7 +748,7 @@ function Chat({ state, setState, storage, notice }: {
             {t('app.busyElsewhere')}
           </p>
         )}
-        <Composer key={edit.key} initialText={edit.text} busy={busy} info={info} imagePreset={modes.imagePreset} assessDraft={assessDraft} onSend={(tx, a) => void send(tx, a)} canRedirect={busy && runConv !== null && runConv === active?.id && !compacting && !redirecting} onRedirect={(tx, a) => void redirectNow(tx, a)} onStop={stop} inputRef={inputRef} />
+        <Composer key={edit.key} initialText={edit.text} busy={busy} info={info} imagePreset={modes.imagePreset} assessDraft={assessDraft} blockMessage={apiBlocked ? t('chatModel.needInternet') : null} onSend={(tx, a) => void send(tx, a)} canRedirect={busy && runConv !== null && runConv === active?.id && !compacting && !redirecting} onRedirect={(tx, a) => void redirectNow(tx, a)} onStop={stop} inputRef={inputRef} />
       </main>
       {statsPane !== 'closed' && (
         <aside className="stats-pane" aria-label={t('statsPane.label')}>
