@@ -173,6 +173,9 @@ export const es: Record<MessageKey, string> & Record<string, string> = {
   'chatModel.label': 'Modelo de este chat',
   'chatModel.option': '{model} · {n} tokens de contexto',
   'chatModel.optionNoContext': '{model} · tamaño de contexto no indicado',
+  'chatModel.groupLocal': 'En esta máquina',
+  'chatModel.groupApi': 'API',
+  'chatModel.needInternet': 'Activa internet en Ajustes para usar un modelo de API.',
 
   'compact.button': 'Compactar chat',
   'compact.group': 'Compactación',

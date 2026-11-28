@@ -7,7 +7,7 @@ import type { McpTool } from './toolRegistry';
 
 export type VisionStatus = 'ok' | 'unavailable' | 'unknown';
 
-export interface ServerInfo extends Omit<ModelEntry, 'id'> {
+export interface ServerInfo extends Omit<ModelEntry, 'id' | 'source'> {
   model: string;
   /** Every model the server lists, in its order; the fields above describe the first. */
   models: ModelEntry[];
@@ -20,6 +20,8 @@ export interface ModelEntry {
   maxPixels: number | null;
   pixelsPerToken: number | null;
   tokensPerImage: number | null;
+  /** `api` models are reached through the chat proxy; `local` stays on lm-serve. */
+  source: 'local' | 'api';
 }
 
 export type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
@@ -73,6 +75,17 @@ function positive(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
 }
 
+/** ServerInfo describes one running model and does not carry `source`; each listed model does. */
+function serverFields(entry: ModelEntry): Omit<ModelEntry, 'id' | 'source'> {
+  return {
+    contextLength: entry.contextLength,
+    vision: entry.vision,
+    maxPixels: entry.maxPixels,
+    pixelsPerToken: entry.pixelsPerToken,
+    tokensPerImage: entry.tokensPerImage,
+  };
+}
+
 function modelEntry(v: unknown): ModelEntry | null {
   const m = obj(v);
   if (!m) return null;
@@ -82,13 +95,15 @@ function modelEntry(v: unknown): ModelEntry | null {
   // input the loaded model takes, and the window it was started with.
   const inputs = obj(m.architecture)?.input_modalities;
   const byModality = Array.isArray(inputs) ? (inputs.includes('image') ? 'ok' : 'unavailable') : 'unknown';
+  const id = typeof m.id === 'string' ? m.id : '';
   return {
-    id: typeof m.id === 'string' ? m.id : '',
+    id,
     contextLength: positive(m.context_length) ?? positive(obj(m.meta)?.n_ctx),
     vision: status === 'ok' || status === 'unavailable' ? status : byModality,
     maxPixels: positive(vision?.max_pixels),
     pixelsPerToken: positive(vision?.pixels_per_token),
     tokensPerImage: positive(vision?.tokens_per_image),
+    source: obj(m.kevin)?.source === 'api' || id.startsWith('api:') ? 'api' : 'local',
   };
 }
 
@@ -98,15 +113,14 @@ export function parseModels(json: unknown): ServerInfo | null {
   const models = Array.isArray(data) ? data.map(modelEntry).filter((e): e is ModelEntry => e !== null && e.id !== '') : [];
   const first = Array.isArray(data) ? modelEntry(data[0]) : null;
   if (!first) return null;
-  const { id, ...rest } = first;
-  return { ...rest, model: id, models: models.length ? models : [first] };
+  return { ...serverFields(first), model: first.id, models: models.length ? models : [first] };
 }
 
 /** The server's figures for one model: the context window and vision follow the model chosen. */
 export function infoForModel(info: ServerInfo | null, id: string | null): ServerInfo | null {
   if (!info) return null;
   const e = info.models.find((m) => m.id === id) ?? info.models[0] ?? null;
-  return e ? { ...e, model: e.id, models: info.models } : info;
+  return e ? { ...serverFields(e), model: e.id, models: info.models } : info;
 }
 
 async function errorFrom(res: Response): Promise<ApiError> {

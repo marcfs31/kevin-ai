@@ -18,6 +18,8 @@ interface Props {
   imagePreset: number;
   assessDraft: (text: string, attachments: Attachment[]) => Assessment;
   onSend: (text: string, attachments: Attachment[]) => void;
+  /** Shown on the same error line as a context overflow, and it blocks sending. */
+  blockMessage?: string | null;
   /** True while the reply streaming in this chat can be steered: a message typed now stops it and goes next. */
   canRedirect: boolean;
   onRedirect: (text: string, attachments: Attachment[]) => void;
@@ -52,7 +54,7 @@ async function readAttachment(file: File, info: ServerInfo | null, preset: numbe
   return { id: newId(), kind: 'text', name: file.name, text: checkText(file.name, text) };
 }
 
-export function Composer({ busy, info, imagePreset, assessDraft, onSend, canRedirect, onRedirect, onStop, inputRef, initialText = '' }: Props) {
+export function Composer({ busy, info, imagePreset, assessDraft, onSend, blockMessage = null, canRedirect, onRedirect, onStop, inputRef, initialText = '' }: Props) {
   const { t, duration, megabytes } = useI18n();
   const [text, setText] = useState(initialText);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -67,7 +69,7 @@ export function Composer({ busy, info, imagePreset, assessDraft, onSend, canRedi
   const assessment = useMemo(() => assessDraft(text, attachments), [assessDraft, text, attachments]);
   const rangeInvalid = attachments.some((a) => a.kind === 'pdf' && !parsePageRange(a.range, a.pages.length));
   const empty = !text.trim() && attachments.length === 0;
-  const blocked = assessment.problems.length > 0 || rangeInvalid || reading.length > 0;
+  const blocked = assessment.problems.length > 0 || rangeInvalid || reading.length > 0 || Boolean(blockMessage);
 
   const addFiles = async (files: File[]) => {
     setErrors([]);
@@ -190,14 +192,21 @@ export function Composer({ busy, info, imagePreset, assessDraft, onSend, canRedi
         onChange={(e) => setText(e.target.value)}
         onKeyDown={onKeyDown}
       />
-      {!empty && (
+      {(!empty || blockMessage) && (
         <div className="estimate" aria-live="polite">
-          <p>
-            {assessment.imagesUnknown
-              ? t('composer.totalUnknown', { n: assessment.newTokens })
-              : t('composer.total', { n: assessment.newTokens, wait: duration(assessment.waitSeconds) })}
-          </p>
-          {assessment.waitSeconds > WARN_WAIT_SECONDS && <p className="warn">{t('composer.waitWarn', { wait: duration(assessment.waitSeconds) })}</p>}
+          {!empty && (
+            <p>
+              {assessment.imagesUnknown
+                ? t('composer.totalUnknown', { n: assessment.newTokens })
+                : t('composer.total', { n: assessment.newTokens, wait: duration(assessment.waitSeconds) })}
+            </p>
+          )}
+          {!empty && assessment.waitSeconds > WARN_WAIT_SECONDS && <p className="warn">{t('composer.waitWarn', { wait: duration(assessment.waitSeconds) })}</p>}
+          {blockMessage && (
+            <p className="error" role="alert">
+              {blockMessage}
+            </p>
+          )}
           {problemText.map((p) => (
             <p key={p} className="error" role="alert">
               {p}
