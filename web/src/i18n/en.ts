@@ -174,6 +174,7 @@ export const en = {
   'chatModel.groupApi': 'API',
   'chatModel.needInternet': 'Turn on internet in Settings to use an API model.',
   'chatModel.offlineApi': 'Choose a model on this machine',
+  'chatModel.missingApi': 'This API model is unavailable',
 
   'compact.button': 'Compact chat',
   'compact.group': 'Compacting',
