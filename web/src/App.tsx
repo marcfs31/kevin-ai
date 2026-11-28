@@ -609,7 +609,13 @@ function Chat({ state, setState, storage, notice }: {
           onStarted={onServeStarted}
         />
         <SettingsPanel settings={state.settings} onChange={updateSettings} />
-            <ToolsPanel settings={state.settings} onChange={updateSettings} load={toolsOn && mcp.key === mcpKey ? mcp.load : null} reload={() => setMcpReload((n) => n + 1)} />
+        <ToolsPanel
+          settings={state.settings}
+          onChange={updateSettings}
+          load={toolsOn && mcp.key === mcpKey ? mcp.load : null}
+          reload={() => setMcpReload((n) => n + 1)}
+          onModels={() => fetchInfo()}
+        />
       </SettingsModal>
       <aside id="sidebar" className="side">
         <Sidebar

@@ -60,6 +60,23 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.requests.append(("POST", self.path, dict(self.headers), body))
+        if self.path.endswith("/messages"):
+            err = getattr(self.server, "anthropic_error", None)
+            if err is not None:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            sse = getattr(self.server, "anthropic_sse", None)
+            if sse is not None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+                return
         if self.path == "/v1/folded":
             self.wfile.write(b"HTTP/1.1 503 Busy\r\nContent-Type: application/json\r\nRetry-After: 1\r\n"
                              b"\tSet-Cookie: injected=1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
@@ -694,6 +711,153 @@ class ApiModelsTest(ProxyTest):
             headers={"Content-Type": "application/json", "Origin": "https://evil.example"})
         self.assertEqual(resp.status, 200)
         self.assertEqual(self.upstream.requests[-1][1], "/v1/chat/completions")
+
+    def test_a_cross_site_model_list_does_not_call_the_api(self):
+        before = len(self.api.requests)
+        resp, data = self.request("GET", "/v1/models", headers={"Origin": "http://evil.example"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(len(self.api.requests), before)
+        self.assertNotIn(b"test-api-key", data)
+        ids = [m["id"] for m in json.loads(data)["data"]]
+        self.assertNotIn("api:gpt-4.1-mini", ids)
+
+    def test_a_base_with_a_password_is_refused_without_echoing_it(self):
+        with self.assertRaises(ValueError) as caught:
+            chat_server.api_base_url("https://user:page-secret@api.openai.com/v1")
+        self.assertNotIn("page-secret", str(caught.exception))
+
+    def test_an_environment_key_with_a_newline_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            chat_server.Server(("127.0.0.1", 0), self.dist, "http://127.0.0.1:9", None, None,
+                               api_base="http://127.0.0.1:9/v1", api_key_remote="page-secret\n")
+        self.assertNotIn("page-secret", str(caught.exception))
+
+    def test_an_anthropic_chat_is_rewritten_and_the_key_stays_out_of_the_answer(self):
+        self.proxy.api_wire = "anthropic"
+        self.proxy.api_ids = {"claude-test"}
+        self.proxy.api_ids_at = time.monotonic()
+        self.api.anthropic_sse = (
+            b'event: content_block_delta\n'
+            b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}\n\n'
+            b'event: message_delta\n'
+            b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+            b'event: message_stop\n'
+            b'data: {"type":"message_stop"}\n\n'
+        )
+        body = json.dumps({
+            "model": "api:claude-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }).encode()
+        resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
+        self.assertEqual(resp.status, 200)
+        self.assertIn(b'"content":"Hi"', data)
+        self.assertIn(b'"finish_reason":"stop"', data)
+        self.assertIn(b"data: [DONE]", data)
+        self.assertNotIn(b"test-api-key", data)
+        self.assertNotIn(b"text_delta", data)
+        posted = [r for r in self.api.requests if r[0] == "POST"][-1]
+        self.assertTrue(posted[1].endswith("/messages"))
+        sent_headers = {name.lower(): value for name, value in posted[2].items()}
+        self.assertEqual(sent_headers.get("x-api-key"), "test-api-key")
+        self.assertNotIn("authorization", sent_headers)
+        sent = json.loads(posted[3])
+        self.assertEqual(sent["model"], "claude-test")
+        self.assertNotIn("chat_template_kwargs", sent)
+        self.api.anthropic_error = b'{"type":"error","error":{"type":"authentication_error","message":"nope"}}'
+        self.api.anthropic_sse = None
+        resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(json.loads(data)["error"]["message"], "nope")
+        self.assertNotIn(b"test-api-key", data)
+
+
+class ApiKeyControlTest(ProxyTest):
+    """The page can set the API key. The answer never contains it."""
+
+    def page(self, **extra):
+        host = "127.0.0.1:%d" % self.port
+        headers = {"Content-Type": "application/json", "Origin": "http://%s" % host}
+        headers.update(extra)
+        return headers
+
+    def post_key(self, doc, headers=None):
+        body = json.dumps(doc).encode()
+        return self.request("POST", "/control/api", body=body, headers=headers or self.page())
+
+    def test_a_named_provider_is_kept_in_memory_and_not_echoed(self):
+        secret = "page-key-not-for-logs"
+        resp, data = self.post_key({"provider": "openai", "key": secret})
+        self.assertEqual(resp.status, 200)
+        self.assertNotIn(secret.encode(), data)
+        doc = json.loads(data)
+        self.assertEqual(doc, {"configured": True, "provider": "openai"})
+        self.assertEqual(self.proxy.api_key_remote, secret)
+        self.assertEqual(self.proxy.api_base.hostname, "api.openai.com")
+        resp, data = self.request("GET", "/control/api", headers=self.page())
+        self.assertEqual(resp.status, 200)
+        self.assertNotIn(secret.encode(), data)
+        self.assertEqual(json.loads(data)["provider"], "openai")
+
+    def test_a_cross_site_post_does_not_set_the_key(self):
+        resp, _ = self.post_key(
+            {"provider": "openai", "key": "stolen"},
+            headers={"Content-Type": "application/json", "Origin": "http://evil.example"})
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(self.proxy.api_key_remote, "")
+        resp, _ = self.post_key({"provider": "openai", "key": "no-origin"}, headers={"Content-Type": "application/json"})
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(self.proxy.api_key_remote, "")
+        # Chrome omits Origin on a same-origin GET, and Referrer-Policy is no-referrer.
+        resp, data = self.request("GET", "/control/api")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(data)["configured"], False)
+        resp, _ = self.request("GET", "/control/api", headers={"Origin": "http://evil.example"})
+        self.assertEqual(resp.status, 403)
+
+    def test_custom_http_off_loopback_is_refused_and_loopback_is_kept(self):
+        resp, _ = self.post_key({"provider": "custom", "key": "k", "base": "http://203.0.113.9/v1"})
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(self.proxy.api_key_remote, "")
+        resp, data = self.post_key({"provider": "custom", "key": "k", "base": "http://127.0.0.1:9/v1"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(data)["provider"], "custom")
+        self.assertEqual(self.proxy.api_base.hostname, "127.0.0.1")
+        self.assertNotIn(b"http://127.0.0.1:9", data)
+
+    def test_clear_restores_the_environment_key(self):
+        self.proxy.api_base_env = "http://127.0.0.1:9/v1"
+        self.proxy.api_key_env = "from-env"
+        resp, data = self.post_key({"provider": "groq", "key": "from-page"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.proxy.api_key_remote, "from-page")
+        resp, data = self.post_key({"provider": "", "key": "", "base": ""})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(data), {"configured": True, "provider": "env"})
+        self.assertEqual(self.proxy.api_key_remote, "from-env")
+        self.assertNotIn(b"from-env", data)
+        self.assertNotIn(b"from-page", data)
+
+    def test_an_unknown_provider_and_a_key_with_a_newline_are_refused(self):
+        resp, _ = self.post_key({"provider": "elsewhere", "key": "k"})
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(self.proxy.api_provider, "")
+        resp, _ = self.post_key({"provider": "openai", "key": "line\nbreak"})
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(self.proxy.api_key_remote, "")
+
+    def test_a_named_provider_picks_its_wire(self):
+        resp, _ = self.post_key({"provider": "xai", "key": "k"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.proxy.api_base.hostname, "api.x.ai")
+        self.assertEqual(self.proxy.api_wire, "openai")
+        resp, _ = self.post_key({"provider": "anthropic", "key": "k"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.proxy.api_wire, "anthropic")
+        self.assertTrue(self.proxy.api_base.path.endswith("/v1"))
+        resp, _ = self.post_key({"provider": "", "key": "", "base": ""})
+        self.assertEqual(self.proxy.api_wire, "openai")
 
 
 if __name__ == "__main__":

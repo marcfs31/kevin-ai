@@ -15,6 +15,11 @@
   model is one of those ids is sent there instead. LM_API_BASE is https, or http on loopback, so the
   key is not sent in clear text. A completion for an API model is refused unless Origin's host matches
   Host, or Origin is absent and Referer's host does. Every other request stays on lm-serve.
+  POST /control/api sets that base and key from the page (OpenAI, Anthropic, xAI, Gemini, Mistral,
+  Groq, DeepSeek, OpenRouter, or a custom https address) and keeps them in this process until
+  restart; the answer never includes the key. A provider that does not speak this page's format,
+  today Anthropic, is rewritten here. GET reports only whether a key is set. The same Origin check
+  applies, and an empty provider restores the environment.
 - /tools/* goes to --tools-upstream (tools/chat_tools.py, default http://127.0.0.1:8081) the same
   way. A request whose Origin is not this server's own address is refused here, and Sec-Fetch-Site
   is passed on so that service can refuse a cross-site request too. LM_SERVE_API_KEY is for lm-serve only and is not sent there.
@@ -32,6 +37,7 @@ Python 3 standard library only.
 """
 
 import argparse
+import chat_providers
 import base64
 import binascii
 import hmac
@@ -159,6 +165,10 @@ def is_api(path):
     return path == "/health" or path.startswith("/v1/") or path.startswith("/tools/") or path.startswith("/tools-local/")
 
 
+# Named providers live in chat_providers. The page source names no remote host.
+API_KEY_MAX = 4096
+
+
 def api_leaf(base, leaf):
     """Path under an API base whose own path is the prefix, for example /v1 + models."""
     return (base.path or "").rstrip("/") + "/" + leaf
@@ -168,6 +178,9 @@ def api_base_url(api_base):
     """LM_API_BASE as URL parts. https anywhere, or http on loopback, so the key stays encrypted."""
     parts = urllib.parse.urlsplit(api_base)
     host = parts.hostname or ""
+    # A user or password in the address would be sent as the Host and must not be echoed.
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("bad LM_API_BASE")
     if (parts.scheme == "https" and host) or (parts.scheme == "http" and is_loopback(host)):
         return parts
     raise ValueError(f"bad LM_API_BASE {api_base!r}")
@@ -265,7 +278,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.authorized():
             return
         path = urllib.parse.urlsplit(self.path).path
-        if is_api(path):
+        if path == "/control/api":
+            self.control_api()
+        elif is_api(path):
             self.proxy()
         elif self.command in ("GET", "HEAD"):
             self.static(path)
@@ -347,11 +362,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def fetch_api_models(self):
         """The API's model rows, or None on a connect error, non-200, or bad JSON. The key stays in the header."""
         base = self.server.api_base
-        headers = {
-            "Host": base.netloc,
-            "Accept": "application/json",
-            "Authorization": "Bearer " + self.server.api_key_remote,
-        }
+        headers = {"Host": base.netloc, "Accept": "application/json"}
+        headers.update(chat_providers.auth_headers(self.server.api_wire, self.server.api_key_remote))
         got = self.read_upstream(base, "GET", api_leaf(base, "models"), None, headers, API_LIST_TIMEOUT_S)
         if got is None or got[0] != 200:
             return None
@@ -443,6 +455,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if status != 200:
             self.send_buffered(status, data, content_type, retry_after)
             return
+        # A browser on another origin sends Origin. Chrome's own GET often does not.
+        # Skip the provider call in the cross-site case so that page cannot spend the key on a list.
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc != (self.headers.get("Host") or ""):
+            self.send_buffered(200, data, "application/json", None)
+            return
         try:
             doc = json.loads(data)
             local_rows = doc["data"] if isinstance(doc, dict) else None
@@ -489,6 +507,100 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload["model"] = bare
         payload.pop("chat_template_kwargs", None)
         return json.dumps(payload).encode()
+
+    def read_body(self):
+        """The request body, or None when an error response was already sent. Never logged."""
+        length = self.headers.get("Content-Length")
+        if length is None:
+            if self.headers.get("Transfer-Encoding"):
+                self.send_json_error(411, "length_required", "Content-Length required")
+                return None
+            return b""
+        try:
+            n = int(length)
+        except ValueError:
+            n = -1
+        if n < 0:
+            self.send_json_error(400, "bad_length", "bad Content-Length")
+            return None
+        if n > 65536:
+            self.send_json_error(413, "too_large", "request body over 64 KiB")
+            return None
+        body = self.rfile.read(n)
+        if len(body) != n:
+            self.close_connection = True
+            return None
+        return body
+
+    def send_api_config(self):
+        """Whether a key is set, and which provider, never the key or the address."""
+        server = self.server
+        body = json.dumps({
+            "configured": bool(server.api_base and server.api_key_remote),
+            "provider": server.api_provider,
+        }).encode()
+        self.send_response(200)
+        self.common_headers()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self.close_connection = True
+
+    def control_api(self):
+        """Set or clear the API key from the page. The key is not echoed.
+        A GET may omit Origin: this server sends Referrer-Policy no-referrer, and Chrome omits Origin
+        on a same-origin GET, so a present Origin that does not match is the cross-site case.
+        A POST must match, the same rule as an API completion, so another site cannot set the key."""
+        if self.command == "GET":
+            origin = self.headers.get("Origin")
+            if origin and urllib.parse.urlsplit(origin).netloc != (self.headers.get("Host") or ""):
+                self.send_json_error(403, "forbidden", "cross-site request")
+                return
+            self.send_api_config()
+            return
+        if not self.api_completion_same_site():
+            self.send_json_error(403, "forbidden", "cross-site request")
+            return
+        if self.command != "POST":
+            self.send_json_error(405, "method_not_allowed", "method not allowed", [("Allow", "GET, POST")])
+            return
+        body = self.read_body()
+        if body is None:
+            return
+        try:
+            doc = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            self.send_json_error(400, "bad_json", "the body is not JSON")
+            return
+        if not isinstance(doc, dict):
+            self.send_json_error(400, "bad_json", "the body is not an object")
+            return
+        provider = doc.get("provider", "")
+        key = doc.get("key", "")
+        base = doc.get("base", "")
+        if not isinstance(provider, str) or not isinstance(key, str) or not isinstance(base, str):
+            self.send_json_error(400, "bad_api_config", "provider, key and base must be strings")
+            return
+        if provider == "":
+            if key or base:
+                self.send_json_error(400, "bad_api_config", "clearing the key takes an empty provider, key and address")
+                return
+            self.server.apply_api_config("", "", "")
+            self.send_api_config()
+            return
+        if not key or len(key) > API_KEY_MAX or any(c in key for c in "\r\n\x00"):
+            self.send_json_error(400, "bad_api_key", "the key is empty or not usable")
+            return
+        try:
+            self.server.apply_api_config(provider, key, base)
+        except ValueError:
+            self.send_json_error(400, "bad_api_config", "the provider or address is not usable")
+            return
+        self.send_api_config()
 
     def api_completion_same_site(self):
         """Origin's host must match Host. With no Origin, Referer's host must, or the post is refused."""
@@ -541,6 +653,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         api_hop = False
+        api_wire = "openai"
+        api_extra = {}
         if not tools and self.api_configured():
             if self.command == "GET" and path == "/v1/models":
                 self.proxy_merged_models()
@@ -556,9 +670,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if routed == "error":
                     return
                 if isinstance(routed, bytes):
-                    body = routed
+                    try:
+                        payload = json.loads(routed)
+                    except (ValueError, UnicodeDecodeError):
+                        self.send_json_error(400, "bad_api_request", "the chat body is not JSON")
+                        return
+                    if not isinstance(payload, dict):
+                        self.send_json_error(400, "bad_api_request", "the chat body is not an object")
+                        return
+                    api_wire = self.server.api_wire
+                    try:
+                        leaf, api_extra, body = chat_providers.prepare_chat(api_wire, payload)
+                    except ValueError:
+                        self.send_json_error(400, "bad_api_request", "this chat cannot be sent to that provider")
+                        return
                     up = self.server.api_base
-                    target = api_leaf(up, "chat/completions")
+                    target = api_leaf(up, leaf)
                     who = "the api"
                     api_hop = True
 
@@ -569,7 +696,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body is not None:
             headers["Content-Length"] = str(len(body))
         if api_hop:
-            headers["Authorization"] = "Bearer " + self.server.api_key_remote
+            headers.update(chat_providers.auth_headers(api_wire, self.server.api_key_remote))
+            headers.update(api_extra)
         elif self.server.api_key and not tools:
             headers["Authorization"] = "Bearer " + self.server.api_key
         conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
@@ -602,6 +730,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (OSError, http.client.HTTPException):
                 self.send_json_error(502, "upstream_failed", f"{who} closed the connection")
                 return
+            translator = None
+            if api_hop and api_wire == "anthropic" and resp.status != 200:
+                raw = resp.read(MAX_BODY + 1)
+                if len(raw) > MAX_BODY:
+                    raw = b""
+                translated = chat_providers.translate_error("anthropic", raw)
+                data = translated if translated is not None else raw
+                self.send_response(resp.status)
+                self.common_headers()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if data:
+                    self.wfile.write(data)
+                self.close_connection = True
+                return
+            if api_hop and api_wire == "anthropic" and resp.status == 200:
+                translator = chat_providers.StreamTranslator("anthropic")
             self.send_response(resp.status)
             self.common_headers()
             for name, value in response_headers(resp):
@@ -613,6 +761,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             while True:
                 chunk = resp.read1(65536)
+                if translator is not None:
+                    if not chunk:
+                        tail = translator.finish()
+                        if tail:
+                            self.wfile.write(tail)
+                            self.wfile.flush()
+                        break
+                    out = translator.feed(chunk)
+                    if out:
+                        self.wfile.write(out)
+                        self.wfile.flush()
+                    continue
                 if not chunk:
                     break
                 self.wfile.write(chunk)
@@ -647,8 +807,14 @@ class Server(http.server.ThreadingHTTPServer):
         self.password = password
         self.api_key = api_key or None
         self.upstream_timeout = upstream_timeout
+        self.api_base_env = api_base or ""
+        if api_key_remote and any(c in api_key_remote for c in "\r\n\x00"):
+            raise ValueError("LM_API_KEY is not usable")
+        self.api_key_env = api_key_remote or ""
         self.api_base = api_base_url(api_base) if api_base else None
         self.api_key_remote = api_key_remote or ""
+        self.api_provider = "env" if self.api_base and self.api_key_remote else ""
+        self.api_wire = "openai"
         self.api_ids = set()          # bare ids, no "api:" prefix
         self.api_rows = []
         self.api_ids_at = 0.0
@@ -656,6 +822,37 @@ class Server(http.server.ThreadingHTTPServer):
         self.files = index_dist(self.dist)
         self.gzipped = {}        # (path, mtime, size) -> compressed bytes: dist is a few MB and changes only when a build is deployed
         super().__init__(addr, Handler)
+
+    def apply_api_config(self, provider, key, base):
+        """Replace the in-memory API key. An empty provider restores LM_API_BASE and LM_API_KEY.
+        Raises ValueError before changing anything when the provider or address is refused."""
+        if provider == "":
+            parts = api_base_url(self.api_base_env) if self.api_base_env else None
+            remote = self.api_key_env
+            chosen = "env" if parts and remote else ""
+            wire = "openai"
+        elif provider == "custom":
+            parts = api_base_url(base)
+            remote = key
+            chosen = "custom"
+            wire = "openai"
+        elif provider in chat_providers.PROVIDERS:
+            if base:
+                raise ValueError("base only for a custom address")
+            parts = api_base_url(chat_providers.base_of(provider))
+            remote = key
+            chosen = provider
+            wire = chat_providers.wire_of(provider)
+        else:
+            raise ValueError("unknown provider")
+        with self.api_lock:
+            self.api_base = parts
+            self.api_key_remote = remote
+            self.api_provider = chosen
+            self.api_wire = wire
+            self.api_ids = set()
+            self.api_rows = []
+            self.api_ids_at = 0.0
 
     def gzip_of(self, path, body):
         """The gzip of a file's bytes, kept until the file changes."""

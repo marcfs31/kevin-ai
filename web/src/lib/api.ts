@@ -151,6 +151,42 @@ export async function fetchServerInfo(signal?: AbortSignal): Promise<ServerInfo>
   return info;
 }
 
+export interface ApiKeyStatus {
+  configured: boolean;
+  provider: string;
+}
+
+function parseApiKeyStatus(doc: unknown, status: number): ApiKeyStatus {
+  if (!doc || typeof doc !== 'object') throw new ApiError(status, null);
+  const rec = doc as { configured?: unknown; provider?: unknown };
+  return {
+    configured: rec.configured === true,
+    provider: typeof rec.provider === 'string' ? rec.provider : '',
+  };
+}
+
+/** Whether this server holds an API key. The key itself is never in the answer. */
+export async function fetchApiKeyStatus(signal?: AbortSignal): Promise<ApiKeyStatus> {
+  const res = await send('/control/api', { signal, headers: { Accept: 'application/json' } });
+  if (!res.ok) throw await errorFrom(res);
+  return parseApiKeyStatus(await res.json().catch(() => null), res.status);
+}
+
+/** Send a key to this server. It stays in that process until restart and is not written here. */
+export async function saveApiKey(
+  body: { provider: string; key: string; base?: string },
+  signal?: AbortSignal,
+): Promise<ApiKeyStatus> {
+  const res = await send('/control/api', {
+    method: 'POST',
+    signal,
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider: body.provider, key: body.key, base: body.base ?? '' }),
+  });
+  if (!res.ok) throw await errorFrom(res);
+  return parseApiKeyStatus(await res.json().catch(() => null), res.status);
+}
+
 /** Starts Qwen, Qwen uncensored, Gemma, Gemma uncensored or WhiteRabbitNeo on the remote host via the Vite /control/serve middleware. */
 export async function startRemoteServe(opts: ServeOptions, signal?: AbortSignal): Promise<ServeResult> {
   const res = await send('/control/serve', {

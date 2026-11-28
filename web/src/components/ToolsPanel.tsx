@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useState } from 'react';
 import { useI18n } from '../i18n';
 import { ApiError, toolsAddCatalog, toolsSearch, toolsStatus, toolsStop, type ToolsStatus } from '../lib/api';
+import { ApiKeyControl } from './ApiKeyControl';
 import { estimateWaitSeconds } from '../lib/estimate';
 import { builtinSpecs, findToolsSpec, webSearchSpec } from '../lib/toolRegistry';
 import { MAX_TOOLS_PER_STEP } from '../lib/toolHost';
@@ -15,13 +16,15 @@ interface Props {
   /** What the chat asked of the servers that are on (App owns it, so the tools and this list agree). */
   load: McpLoad | null;
   reload: () => void;
+  /** Reload the model list after a key is saved, so API rows can appear. */
+  onModels: () => void;
 }
 
 type Test = { kind: 'idle' } | { kind: 'running' } | { kind: 'ok'; n: number } | { kind: 'error'; reason: string };
 
 /** Settings > Tools and internet: the MCP servers and their tools, the internet switch and the search
  * address, how much of each request the tool definitions may take, and when to ask first. */
-export function ToolsPanel({ settings, onChange, load, reload }: Props) {
+export function ToolsPanel({ settings, onChange, load, reload, onModels }: Props) {
   const { t, tp, num, duration } = useI18n();
   const id = useId();
   const cfg = settings.toolsConfig;
@@ -133,6 +136,13 @@ export function ToolsPanel({ settings, onChange, load, reload }: Props) {
           </span>
         </div>
       </div>
+
+      <ApiKeyControl
+        onSaved={() => {
+          if (!net.on) setNet({ on: true });
+          onModels();
+        }}
+      />
 
       <div className="field field-wide">
         <h3>{t('tools.servers')}</h3>
