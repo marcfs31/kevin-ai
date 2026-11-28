@@ -13,6 +13,7 @@ import { TokenLine } from './TokenLine';
 const KNOWN_CODES = new Set([
   'image_unsupported', 'image_invalid', 'image_too_large', 'too_many_images', 'context_overflow',
   'stream_cut', 'bad_stream', 'summary_empty', 'bad_models', 'upstream_unreachable', 'upstream_failed',
+  'key_local_only', 'api_unconfigured',
 ]);
 
 /** A reply error in the user's language, by code where known. */

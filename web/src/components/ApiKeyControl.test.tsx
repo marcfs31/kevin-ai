@@ -25,7 +25,7 @@ describe('ApiKeyControl', () => {
     const onSaved = vi.fn();
     render(
       <I18nProvider locale="en">
-        <ApiKeyControl onSaved={onSaved} />
+        <ApiKeyControl onSaved={onSaved} onCleared={() => {}} />
       </I18nProvider>,
     );
     await screen.findByText('No API key is set.');
@@ -50,7 +50,7 @@ describe('ApiKeyControl', () => {
     vi.stubGlobal('fetch', fetch);
     render(
       <I18nProvider locale="en">
-        <ApiKeyControl onSaved={() => {}} />
+        <ApiKeyControl onSaved={() => {}} onCleared={() => {}} />
       </I18nProvider>,
     );
     await screen.findByText('No API key is set.');
@@ -60,5 +60,29 @@ describe('ApiKeyControl', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save key' }));
     expect((await screen.findByRole('alert')).textContent).toBe('Enter an https address, or http on this machine.');
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('removing the key reloads models and does not turn the internet on', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === '/control/api' && (!init?.method || init.method === 'GET')) {
+          return json({ configured: true, provider: 'openai' });
+        }
+        if (String(input) === '/control/api' && init?.method === 'POST') return json({ configured: false, provider: '' });
+        return json({ error: { message: 'no', code: 'nope' } }, 500);
+      }),
+    );
+    const onSaved = vi.fn();
+    const onCleared = vi.fn();
+    render(
+      <I18nProvider locale="en">
+        <ApiKeyControl onSaved={onSaved} onCleared={onCleared} />
+      </I18nProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove the key set from this page' }));
+    await waitFor(() => expect(onCleared).toHaveBeenCalledTimes(1));
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(screen.getByText(/Key removed\./)).toBeTruthy();
   });
 });

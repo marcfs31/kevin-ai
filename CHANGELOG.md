@@ -11,6 +11,14 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - Settings, under Tools and internet, has a provider selector and a key field. Saving sends the key to this server, which keeps it in memory until restart and does not store it in the browser. The selector offers OpenAI, Anthropic, xAI, Google Gemini, Mistral, Groq, DeepSeek, OpenRouter, or a custom https address. A custom address must be https, or http on loopback. Saving turns the internet switch on so those models can appear in the picker. Anthropic is rewritten into this page's format. Its temperature control is left off, because current Claude models reject one. A provider stream that stops short stays a failed reply.
 
+### Fixed
+- A completion whose model id starts with `api:` is refused when no API key is set, so it is not answered by the local model.
+- A picker id is `api:` plus the provider and the model. A chat saved on one provider is refused after a switch, until a model from the new list is chosen.
+- The page can set an API key only from this machine. A server reached over the LAN keeps using `LM_API_KEY`.
+- One request uses one snapshot of the address and the key, so a provider change while it is in flight cannot send the new key to the previous provider.
+- An Anthropic turn that must not call a tool still sends the tool definitions, with tool choice set to none, so a history that already used a tool can finish.
+- Removing the key from Settings reloads the model list and leaves the internet switch as it was.
+
 ## [1.0.11] - 2026-11-28
 
 ### Added

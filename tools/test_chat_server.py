@@ -50,6 +50,9 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(("GET", self.path, dict(self.headers), b""))
+        hold = getattr(self.server, "hold_models", None)
+        if hold is not None and self.path.endswith("/models"):
+            hold.wait(timeout=5)
         body = json.dumps({"object": "list", "data": self.server.models}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -590,7 +593,7 @@ class ApiModelsTest(ProxyTest):
         resp, data = self.request("GET", "/v1/models")
         self.assertEqual(resp.status, 200)
         ids = [m["id"] for m in json.loads(data)["data"]]
-        self.assertEqual(ids, ["fake", "api:gpt-4.1-mini"])
+        self.assertEqual(ids, ["fake", "api:env:gpt-4.1-mini"])
         api_row = json.loads(data)["data"][1]
         self.assertEqual(api_row["kevin"]["source"], "api")
         self.assertEqual(api_row["context_length"], 128000)
@@ -600,7 +603,7 @@ class ApiModelsTest(ProxyTest):
         self.api.models = [{"id": "gpt-4.1-mini"}]
         self.request("GET", "/v1/models")  # fill the allowlist
         body = json.dumps({
-            "model": "api:gpt-4.1-mini",
+            "model": "api:env:gpt-4.1-mini",
             "messages": [{"role": "user", "content": "hi"}],
             "stream": True,
             "chat_template_kwargs": {"enable_thinking": True},
@@ -627,7 +630,7 @@ class ApiModelsTest(ProxyTest):
     def test_an_unlisted_api_id_is_refused_and_not_forwarded(self):
         self.api.models = [{"id": "gpt-4.1-mini"}]
         self.request("GET", "/v1/models")
-        body = json.dumps({"model": "api:not-a-model", "messages": []}).encode()
+        body = json.dumps({"model": "api:env:not-a-model", "messages": []}).encode()
         resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
         self.assertEqual(resp.status, 400)
         self.assertEqual(json.loads(data)["error"]["code"], "unknown_api_model")
@@ -636,7 +639,7 @@ class ApiModelsTest(ProxyTest):
 
     def test_a_path_shaped_api_id_is_refused_without_calling_the_api(self):
         before = len(self.api.requests)
-        for model in ("api:../gpt-4.1-mini", "api:org/../model"):
+        for model in ("api:env:../gpt-4.1-mini", "api:env:org/../model"):
             body = json.dumps({"model": model, "messages": []}).encode()
             resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
             self.assertEqual(resp.status, 400, model)
@@ -663,15 +666,15 @@ class ApiModelsTest(ProxyTest):
         self.api.models = [{"id": "org/model"}]
         resp, data = self.request("GET", "/v1/models")
         self.assertEqual(resp.status, 200)
-        self.assertIn("api:org/model", [m["id"] for m in json.loads(data)["data"]])
-        body = json.dumps({"model": "api:org/model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+        self.assertIn("api:env:org/model", [m["id"] for m in json.loads(data)["data"]])
+        body = json.dumps({"model": "api:env:org/model", "messages": [{"role": "user", "content": "hi"}]}).encode()
         resp, _ = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
         self.assertEqual(resp.status, 200)
         posted = [r for r in self.api.requests if r[0] == "POST"]
         self.assertEqual(len(posted), 1)
         self.assertEqual(json.loads(posted[0][3])["model"], "org/model")
         before_posts = len(posted)
-        body = json.dumps({"model": "api:org/other", "messages": []}).encode()
+        body = json.dumps({"model": "api:env:org/other", "messages": []}).encode()
         resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
         self.assertEqual(resp.status, 400)
         self.assertEqual(json.loads(data)["error"]["code"], "unknown_api_model")
@@ -680,7 +683,7 @@ class ApiModelsTest(ProxyTest):
     def test_a_foreign_origin_does_not_reach_the_api_and_a_matching_one_does(self):
         self.api.models = [{"id": "gpt-4.1-mini"}]
         self.request("GET", "/v1/models")
-        body = json.dumps({"model": "api:gpt-4.1-mini", "messages": []}).encode()
+        body = json.dumps({"model": "api:env:gpt-4.1-mini", "messages": []}).encode()
         before = len(self.api.requests)
         resp, data = self.request(
             "POST", "/v1/chat/completions", body=body,
@@ -719,7 +722,7 @@ class ApiModelsTest(ProxyTest):
         self.assertEqual(len(self.api.requests), before)
         self.assertNotIn(b"test-api-key", data)
         ids = [m["id"] for m in json.loads(data)["data"]]
-        self.assertNotIn("api:gpt-4.1-mini", ids)
+        self.assertNotIn("api:env:gpt-4.1-mini", ids)
 
     def test_a_base_with_a_password_is_refused_without_echoing_it(self):
         with self.assertRaises(ValueError) as caught:
@@ -745,7 +748,7 @@ class ApiModelsTest(ProxyTest):
             b'data: {"type":"message_stop"}\n\n'
         )
         body = json.dumps({
-            "model": "api:claude-test",
+            "model": "api:env:claude-test",
             "messages": [{"role": "user", "content": "hi"}],
             "stream": True,
             "chat_template_kwargs": {"enable_thinking": True},
@@ -771,6 +774,54 @@ class ApiModelsTest(ProxyTest):
         self.assertEqual(resp.status, 400)
         self.assertEqual(json.loads(data)["error"]["message"], "nope")
         self.assertNotIn(b"test-api-key", data)
+
+    def test_a_chat_from_another_provider_is_refused_without_a_post(self):
+        self.api.models = [{"id": "gpt-4.1-mini"}]
+        self.request("GET", "/v1/models")
+        before = len(self.api.requests)
+        with self.proxy.api_lock:
+            self.proxy.api_scope = "openai"
+        for model in ("api:env:gpt-4.1-mini", "api:gpt-4.1-mini"):
+            body = json.dumps({"model": model, "messages": []}).encode()
+            resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
+            self.assertEqual(resp.status, 400, model)
+            self.assertEqual(json.loads(data)["error"]["code"], "unknown_api_model", model)
+        self.assertEqual([r for r in self.api.requests[before:] if r[0] == "POST"], [])
+
+    def test_a_provider_change_during_the_request_keeps_the_old_key(self):
+        hold = threading.Event()
+        self.api.hold_models = hold
+        self.api.models = [{"id": "gpt-4.1-mini"}]
+        body = json.dumps({"model": "api:env:gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}).encode()
+        result = {}
+
+        def run():
+            result["got"] = self.request("POST", "/v1/chat/completions", body=body, headers=self.page_headers())
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not any(r[0] == "GET" and r[1].endswith("/models") for r in self.api.requests):
+                time.sleep(0.01)
+            self.assertTrue(any(r[0] == "GET" for r in self.api.requests))
+            with self.proxy.api_lock:
+                self.proxy.api_key_remote = "new-key-must-not-leave"
+                self.proxy.api_scope = "openai"
+                self.proxy.api_base = chat_server.api_base_url("https://api.openai.com/v1")
+        finally:
+            hold.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        resp, data = result["got"]
+        self.assertEqual(resp.status, 200)
+        self.assertNotIn(b"new-key-must-not-leave", data)
+        posted = [r for r in self.api.requests if r[0] == "POST"]
+        self.assertEqual(len(posted), 1)
+        sent_headers = {name.lower(): value for name, value in posted[0][2].items()}
+        self.assertEqual(sent_headers.get("authorization"), "Bearer test-api-key")
+        gets = [r for r in self.api.requests if r[0] == "GET"]
+        self.assertEqual(gets[0][2].get("Authorization"), "Bearer test-api-key")
 
 
 class ApiKeyControlTest(ProxyTest):
@@ -852,12 +903,65 @@ class ApiKeyControlTest(ProxyTest):
         self.assertEqual(resp.status, 200)
         self.assertEqual(self.proxy.api_base.hostname, "api.x.ai")
         self.assertEqual(self.proxy.api_wire, "openai")
+        self.assertEqual(self.proxy.api_scope, "xai")
         resp, _ = self.post_key({"provider": "anthropic", "key": "k"})
         self.assertEqual(resp.status, 200)
         self.assertEqual(self.proxy.api_wire, "anthropic")
+        self.assertEqual(self.proxy.api_scope, "anthropic")
         self.assertTrue(self.proxy.api_base.path.endswith("/v1"))
         resp, _ = self.post_key({"provider": "", "key": "", "base": ""})
         self.assertEqual(self.proxy.api_wire, "openai")
+
+    def test_removing_the_key_refuses_an_api_completion(self):
+        api = start(FakeUpstream())
+        try:
+            port = api.server_address[1]
+            resp, _ = self.post_key({
+                "provider": "custom",
+                "key": "page-secret",
+                "base": "http://127.0.0.1:%d/v1" % port,
+            })
+            self.assertEqual(resp.status, 200)
+            scope = self.proxy.api_scope
+            self.assertTrue(scope.startswith("c"))
+            resp, _ = self.post_key({"provider": "", "key": ""})
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(self.proxy.api_key_remote, "")
+            before_local = len(self.upstream.requests)
+            before_api = len(api.requests)
+            body = json.dumps({"model": "api:%s:gpt" % scope, "messages": []}).encode()
+            resp, data = self.request("POST", "/v1/chat/completions", body=body, headers=self.page())
+            self.assertEqual(resp.status, 400)
+            self.assertEqual(json.loads(data)["error"]["code"], "api_unconfigured")
+            self.assertNotIn(b"page-secret", data)
+            self.assertEqual(self.upstream.requests[before_local:], [])
+            self.assertEqual(api.requests[before_api:], [])
+        finally:
+            api.shutdown()
+            api.server_close()
+
+    def test_a_key_posted_from_a_lan_host_is_refused(self):
+        self.proxy.password = "pw"
+        token = base64.b64encode(b"any:pw").decode()
+        resp, data = self.post_key(
+            {"provider": "openai", "key": "page-secret", "base": ""},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Basic " + token,
+                "Host": "192.0.2.10",
+                "Origin": "http://192.0.2.10",
+            },
+        )
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(json.loads(data)["error"]["code"], "key_local_only")
+        self.assertNotIn(b"page-secret", data)
+        self.assertEqual(self.proxy.api_key_remote, "")
+        resp, data = self.request(
+            "GET", "/control/api",
+            headers={"Authorization": "Basic " + token, "Host": "192.0.2.10"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(data)["configured"], False)
 
 
 if __name__ == "__main__":

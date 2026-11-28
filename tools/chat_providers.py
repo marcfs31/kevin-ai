@@ -479,8 +479,9 @@ def _tool_result(message):
 
 def _tools(payload):
     choice = payload.get("tool_choice")
-    if choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none"):
-        return None, None
+    # "none" means do not call a tool on this turn. The history may still contain tool_use blocks,
+    # and Anthropic rejects those unless the definitions stay on the request.
+    disable = choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none")
     raw = payload.get("tools")
     tools = []
     if isinstance(raw, list):
@@ -500,6 +501,8 @@ def _tools(payload):
             tools.append({"name": name, "description": description, "input_schema": parameters})
     if not tools:
         return None, None
+    if disable:
+        return tools, {"type": "none"}
     tool_choice = None
     if isinstance(choice, dict) and choice.get("type") == "function":
         function = choice.get("function")

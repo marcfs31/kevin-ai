@@ -348,6 +348,8 @@ export const es: Record<MessageKey, string> & Record<string, string> = {
   'error.upstream_failed': 'lm-serve cerró la conexión antes de responder.',
   'error.stream': 'El servidor detuvo la respuesta con un error: {message}',
   'error.unauthorized': 'El servidor rechazó la petición: revisa la clave de la API en el proxy.',
+  'error.key_local_only': 'Configura la clave de la API en el entorno del servidor. Esta página solo puede poner una en esta máquina.',
+  'error.api_unconfigured': 'No hay clave de API, así que este chat no se puede enviar.',
   'error.tooLarge': 'La petición es demasiado grande para el servidor.',
   'error.http': 'El servidor respondió {status}: {message}',
   'error.storageFull': 'El almacenamiento del navegador está lleno y los últimos cambios no se guardan. Elimina algunas conversaciones.',

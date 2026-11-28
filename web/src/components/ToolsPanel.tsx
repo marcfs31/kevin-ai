@@ -142,6 +142,7 @@ export function ToolsPanel({ settings, onChange, load, reload, onModels }: Props
           if (!net.on) setNet({ on: true });
           onModels();
         }}
+        onCleared={onModels}
       />
 
       <div className="field field-wide">

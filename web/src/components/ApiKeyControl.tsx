@@ -24,7 +24,7 @@ function usableBase(base: string): boolean {
 
 /** Settings control that sends an API key to this server. The key is kept in component state only
  * until the request, then cleared. It is not written to the conversation store. */
-export function ApiKeyControl({ onSaved }: { onSaved: () => void }) {
+export function ApiKeyControl({ onSaved, onCleared }: { onSaved: () => void; onCleared: () => void }) {
   const { t } = useI18n();
   const id = useId();
   const [status, setStatus] = useState<ApiKeyStatus | null>(null);
@@ -94,7 +94,7 @@ export function ApiKeyControl({ onSaved }: { onSaved: () => void }) {
       setProvider(isProvider(next.provider) ? next.provider : '');
       setStatus(next);
       setNote(t('apiKey.removed'));
-      onSaved();
+      onCleared();
     } catch (e) {
       setError(e instanceof ApiError ? errorText(t, e) : t('error.network'));
     } finally {

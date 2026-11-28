@@ -20,4 +20,17 @@ describe('ChatModelSelect', () => {
     expect(apiOption.value).toBe('api:gpt-4.1-mini');
     expect(apiOption.textContent).not.toContain('api:');
   });
+
+  it('shows the bare name of a provider-scoped model', () => {
+    const scoped: ModelEntry = { ...api, id: 'api:openai:gpt-4.1-mini' };
+    render(
+      <I18nProvider locale="en">
+        <ChatModelSelect models={[scoped]} value="api:openai:gpt-4.1-mini" disabled={false} onChange={() => {}} />
+      </I18nProvider>,
+    );
+    const option = screen.getByRole('option', { name: /gpt-4\.1-mini/ }) as HTMLOptionElement;
+    expect(option.value).toBe('api:openai:gpt-4.1-mini');
+    expect(option.textContent).not.toContain('openai');
+    expect(option.textContent).toContain('gpt-4.1-mini');
+  });
 });

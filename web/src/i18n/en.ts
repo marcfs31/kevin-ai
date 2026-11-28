@@ -342,6 +342,8 @@ export const en = {
   'error.upstream_failed': 'lm-serve closed the connection before answering.',
   'error.stream': 'The server stopped the reply with an error: {message}',
   'error.unauthorized': 'The server refused the request: check the API key on the proxy.',
+  'error.key_local_only': 'Set the API key in the server environment. This page can set one only on this machine.',
+  'error.api_unconfigured': 'No API key is set, so this chat cannot be sent.',
   'error.tooLarge': 'The request is too large for the server.',
   'error.http': 'The server answered {status}: {message}',
   'error.storageFull': 'Browser storage is full, so recent changes are not saved. Delete some conversations.',

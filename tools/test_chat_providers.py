@@ -219,9 +219,15 @@ class Providers(unittest.TestCase):
             {"role": "user", "content": "thanks"},
         ])
 
-    def test_anthropic_tool_choice_none_drops_tools(self):
-        messages = [{"role": "user", "content": "Hi"}]
-        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    def test_anthropic_tool_choice_none_keeps_definitions(self):
+        messages = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+            }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "4"},
+        ]
+        tools = [{"type": "function", "function": {"name": "lookup", "description": "Look", "parameters": {"type": "object"}}}]
         for choice in ("none", {"type": "none"}):
             _, headers, body = providers.prepare_chat("anthropic", {
                 "model": "claude",
@@ -230,9 +236,10 @@ class Providers(unittest.TestCase):
                 "tool_choice": choice,
             })
             parsed = json.loads(body)
-            self.assertNotIn("tools", parsed)
-            self.assertNotIn("tool_choice", parsed)
-            self.assertNotIn("system", parsed)
+            self.assertEqual(parsed["tool_choice"], {"type": "none"})
+            self.assertEqual(parsed["tools"][0]["name"], "lookup")
+            self.assertEqual(parsed["messages"][1]["content"][0]["type"], "tool_use")
+            self.assertEqual(parsed["messages"][2]["content"][0]["type"], "tool_result")
             self.assertEqual(headers, {})
             self.assertNotIn(KEY.encode(), body)
 
