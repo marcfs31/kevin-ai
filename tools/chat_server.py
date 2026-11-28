@@ -8,16 +8,19 @@
 - GET of a file under --dist is served with its MIME type and a strict Content-Security-Policy, gzipped
   when the browser accepts it (text files only; the compressed bytes are kept until the file changes);
   "/" is index.html. No directory listings; a path that resolves outside --dist is a 404.
-- /v1/* and /health go to --upstream unchanged, and the answer comes back as it arrives
-  (server-sent events are not buffered). When the browser goes away, the upstream connection is
-  closed, which stops lm-serve's reply, even while it is still reading the prompt.
+- /v1/* and /health go to --upstream, and the answer comes back as it arrives (server-sent events
+  are not buffered). When the browser goes away, the upstream connection is closed, which stops
+  lm-serve's reply, even while it is still reading the prompt. When LM_API_BASE and LM_API_KEY are
+  both set, GET /v1/models appends that API's models (ids prefixed api:) and a completion whose
+  model is one of those ids is sent there instead. Every other request stays on lm-serve.
 - /tools/* goes to --tools-upstream (tools/chat_tools.py, default http://127.0.0.1:8081) the same
   way. A request whose Origin is not this server's own address is refused here, and Sec-Fetch-Site
   is passed on so that service can refuse a cross-site request too. LM_SERVE_API_KEY is for lm-serve only and is not sent there.
 - /tools-local/* goes to --tools-local-upstream (a second copy of the tool service, on this Mac) with the
   same checks and headers, and the prefix is rewritten to /tools/ upstream. Without that option it is a 404.
-- LM_SERVE_API_KEY in the environment is sent upstream as "Authorization: Bearer <key>"; it is
-  never sent to the browser, and the browser's own Authorization and Cookie headers are dropped.
+- LM_SERVE_API_KEY in the environment is sent to lm-serve as "Authorization: Bearer <key>"; it is
+  never sent to the browser or to the API, and the browser's own Authorization and Cookie headers
+  are dropped. LM_API_KEY is sent only to LM_API_BASE, never to lm-serve, the tool service, or the browser.
 - It listens on 127.0.0.1. A --host that is not loopback needs CHAT_PASSWORD in the
   environment: every request then needs HTTP Basic auth with that password (any user name).
   Without a password, requests must name a loopback Host (a DNS-rebinding guard).
@@ -38,12 +41,17 @@ import os
 import select
 import socket
 import sys
+import threading
+import time
 import urllib.parse
 import zlib
 
 MAX_BODY = 24 * 1024 * 1024
 CLIENT_TIMEOUT_S = 60
 CONNECT_TIMEOUT_S = 10
+API_PREFIX = "api:"
+API_LIST_TTL_S = 60
+API_LIST_TIMEOUT_S = 10
 
 CSP = "; ".join([
     "default-src 'none'",
@@ -147,6 +155,32 @@ def response_headers(upstream):
 
 def is_api(path):
     return path == "/health" or path.startswith("/v1/") or path.startswith("/tools/") or path.startswith("/tools-local/")
+
+
+def api_leaf(base, leaf):
+    """Path under an API base whose own path is the prefix, for example /v1 + models."""
+    return (base.path or "").rstrip("/") + "/" + leaf
+
+
+def api_model_rows(items):
+    """(bare ids, picker rows) copied from an API /models data array. id gains the api: prefix."""
+    ids = set()
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        bare = item.get("id")
+        if not isinstance(bare, str) or not bare:
+            continue
+        row = {key: value for key, value in item.items() if key != "id"}
+        row["id"] = API_PREFIX + bare
+        kevin = row.get("kevin")
+        kevin = dict(kevin) if isinstance(kevin, dict) else {}
+        kevin["source"] = "api"
+        row["kevin"] = kevin
+        ids.add(bare)
+        rows.append(row)
+    return ids, rows
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -261,6 +295,173 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             return True
 
+    def api_configured(self):
+        return bool(self.server.api_base and self.server.api_key_remote)
+
+    def read_upstream(self, up, method, target, body, headers, read_timeout):
+        """One buffered response (status, body, content-type, retry-after), or None if the hop failed.
+        Nothing read here is logged."""
+        conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(up.hostname, up.port, timeout=CONNECT_TIMEOUT_S)
+        try:
+            conn.connect()
+            conn.sock.settimeout(read_timeout)
+            conn.request(method, target, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read(MAX_BODY + 1)
+            if len(data) > MAX_BODY:
+                return None
+            return resp.status, data, resp.getheader("Content-Type"), resp.getheader("Retry-After")
+        except (OSError, http.client.HTTPException):
+            return None
+        finally:
+            conn.close()
+
+    def fetch_api_models(self):
+        """The API's model rows, or None on a connect error, non-200, or bad JSON. The key stays in the header."""
+        base = self.server.api_base
+        headers = {
+            "Host": base.netloc,
+            "Accept": "application/json",
+            "Authorization": "Bearer " + self.server.api_key_remote,
+        }
+        got = self.read_upstream(base, "GET", api_leaf(base, "models"), None, headers, API_LIST_TIMEOUT_S)
+        if got is None or got[0] != 200:
+            return None
+        try:
+            doc = json.loads(got[1])
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
+            return None
+        return api_model_rows(doc["data"])
+
+    def refresh_api_list(self, force=False):
+        """Return (bare ids, listed, rows). On failure leave the previous set and return listed False.
+
+        Never raises. A failed refresh does not move api_ids_at when the old set is non-empty; when the
+        old set is empty, api_ids_at is set so a down API is not retried on every models poll inside the TTL.
+        """
+        now = time.monotonic()
+        with self.server.api_lock:
+            if not force and self.server.api_ids_at and now - self.server.api_ids_at < API_LIST_TTL_S:
+                return set(self.server.api_ids), True, list(self.server.api_rows)
+        fetched = self.fetch_api_models()
+        with self.server.api_lock:
+            if fetched is None:
+                if not self.server.api_ids:
+                    self.server.api_ids_at = time.monotonic()
+                return set(self.server.api_ids), False, []
+            ids, rows = fetched
+            self.server.api_ids = ids
+            self.server.api_rows = rows
+            self.server.api_ids_at = time.monotonic()
+            return set(ids), True, list(rows)
+
+    def refresh_api_ids(self, force=False):
+        """The bare id set. On failure the previous set is left in place and returned. Never raises."""
+        ids, _listed, _rows = self.refresh_api_list(force)
+        return ids
+
+    def send_unknown_api_model(self):
+        body = json.dumps({"error": {
+            "message": "unknown api model",
+            "type": "invalid_request_error",
+            "code": "unknown_api_model",
+        }}).encode()
+        self.send_response(400)
+        self.common_headers()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def send_buffered(self, status, data, content_type, retry_after):
+        class Headers:
+            def getheader(self, name, content_type=content_type, retry_after=retry_after):
+                if name == "Content-Type":
+                    return content_type
+                if name == "Retry-After":
+                    return retry_after
+                return None
+
+        self.send_response(status)
+        self.common_headers()
+        for name, value in response_headers(Headers()):
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def proxy_merged_models(self):
+        """Local /v1/models, then the API's rows. A local failure is today's 502 and does not call the API.
+        An API failure still returns the local body, with neither the key nor the base URL in it."""
+        headers = {"Host": self.server.upstream.netloc}
+        if self.headers.get("Accept"):
+            headers["Accept"] = self.headers["Accept"]
+        if self.server.api_key:
+            headers["Authorization"] = "Bearer " + self.server.api_key
+        got = self.read_upstream(
+            self.server.upstream, "GET", self.path, None, headers, self.server.upstream_timeout)
+        if got is None:
+            self.send_json_error(502, "upstream_unreachable", "lm-serve is not reachable")
+            return
+        status, data, content_type, retry_after = got
+        if status != 200:
+            self.send_buffered(status, data, content_type, retry_after)
+            return
+        try:
+            doc = json.loads(data)
+            local_rows = doc["data"] if isinstance(doc, dict) else None
+            if not isinstance(local_rows, list):
+                raise ValueError
+        except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+            self.send_buffered(200, data, "application/json", None)
+            return
+        _ids, listed, extra = self.refresh_api_list(force=False)
+        if not listed:
+            self.send_buffered(200, data, "application/json", None)
+            return
+        local_rows.extend(extra)
+        self.send_buffered(200, json.dumps(doc).encode(), "application/json", None)
+
+    def api_completion_body(self, body):
+        """Rewritten POST bytes for the API, None to stay on lm-serve, or 'error' when 400 was sent.
+
+        A bare id containing '/' or '..', or an empty one, is refused before any connection.
+        An unknown api: id is refreshed once and then refused without posting the completion.
+        """
+        if not body:
+            return None
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        model = payload.get("model")
+        if not isinstance(model, str) or not model.startswith(API_PREFIX):
+            return None
+        bare = model[len(API_PREFIX):]
+        if not bare or "/" in bare or ".." in bare:
+            self.send_unknown_api_model()
+            return "error"
+        ids = self.refresh_api_ids(force=False)
+        if bare not in ids:
+            ids = self.refresh_api_ids(force=True)
+        if bare not in ids:
+            self.send_unknown_api_model()
+            return "error"
+        payload["model"] = bare
+        payload.pop("chat_template_kwargs", None)
+        return json.dumps(payload).encode()
+
     def proxy(self):
         path = urllib.parse.urlsplit(self.path).path
         local = path.startswith("/tools-local/")
@@ -302,13 +503,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json_error(411, "length_required", "Content-Length required")
             return
 
+        api_hop = False
+        if not tools and self.api_configured():
+            if self.command == "GET" and path == "/v1/models":
+                self.proxy_merged_models()
+                return
+            if self.command == "POST" and path == "/v1/chat/completions":
+                routed = self.api_completion_body(body)
+                if routed == "error":
+                    return
+                if isinstance(routed, bytes):
+                    body = routed
+                    up = self.server.api_base
+                    target = api_leaf(up, "chat/completions")
+                    who = "the api"
+                    api_hop = True
+
         headers = {"Host": up.netloc}
         for name in ("Content-Type", "Accept") + (("Sec-Fetch-Site",) if tools else ()):
             if self.headers.get(name):
                 headers[name] = self.headers[name]
         if body is not None:
             headers["Content-Length"] = str(len(body))
-        if self.server.api_key and not tools:
+        if api_hop:
+            headers["Authorization"] = "Bearer " + self.server.api_key_remote
+        elif self.server.api_key and not tools:
             headers["Authorization"] = "Bearer " + self.server.api_key
         conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
         # A short connect timeout, so an upstream host that is off fails fast; then the long
@@ -368,7 +587,8 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, dist, upstream, password, api_key, upstream_timeout=3600, tools_upstream=None, tools_local_upstream=None):
+    def __init__(self, addr, dist, upstream, password, api_key, upstream_timeout=3600, tools_upstream=None,
+                 tools_local_upstream=None, api_base=None, api_key_remote=None):
         family = socket.AF_INET6 if ":" in addr[0] else socket.AF_INET
         self.address_family = family
         self.dist = os.path.realpath(dist)
@@ -384,6 +604,14 @@ class Server(http.server.ThreadingHTTPServer):
         self.password = password
         self.api_key = api_key or None
         self.upstream_timeout = upstream_timeout
+        self.api_base = urllib.parse.urlsplit(api_base) if api_base else None
+        self.api_key_remote = api_key_remote or ""
+        self.api_ids = set()          # bare ids, no "api:" prefix
+        self.api_rows = []
+        self.api_ids_at = 0.0
+        self.api_lock = threading.Lock()
+        if self.api_base and (self.api_base.scheme not in ("http", "https") or not self.api_base.hostname):
+            raise ValueError(f"bad LM_API_BASE {api_base!r}")
         self.files = index_dist(self.dist)
         self.gzipped = {}        # (path, mtime, size) -> compressed bytes: dist is a few MB and changes only when a build is deployed
         super().__init__(addr, Handler)
@@ -431,12 +659,14 @@ def main(argv=None, env=None):
         sys.exit(f"chat_server: {args.dist}/index.html not found: build the app first (npm run build in web/)")
     try:
         server = Server((args.host, args.port), args.dist, args.upstream, password, env.get("LM_SERVE_API_KEY"),
-                        args.upstream_timeout, args.tools_upstream, args.tools_local_upstream)
+                        args.upstream_timeout, args.tools_upstream, args.tools_local_upstream,
+                        env.get("LM_API_BASE"), env.get("LM_API_KEY"))
     except (OSError, ValueError) as e:
         sys.exit(f"chat_server: {e}")
     host = f"[{args.host}]" if ":" in args.host else args.host
+    api_models = "on" if server.api_base and server.api_key_remote else "off"
     print(f"chat_server: http://{host}:{server.server_address[1]}/ -> {args.upstream}"
-          f"{' (password required)' if password else ''}", file=sys.stderr, flush=True)
+          f"{' (password required)' if password else ''} api models: {api_models}", file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

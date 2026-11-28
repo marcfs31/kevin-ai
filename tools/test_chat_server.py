@@ -38,6 +38,7 @@ class FakeUpstream(http.server.ThreadingHTTPServer):
         self.gone = threading.Event()
         self.prefill_s = 0.0
         self.events = EVENTS
+        self.models = [{"id": "fake"}]
         super().__init__(("127.0.0.1", 0), FakeHandler)
 
 
@@ -49,7 +50,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(("GET", self.path, dict(self.headers), b""))
-        body = b'{"object":"list","data":[{"id":"fake"}]}'
+        body = json.dumps({"object": "list", "data": self.server.models}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -127,7 +128,9 @@ class ProxyTest(unittest.TestCase):
         tools_url = "http://127.0.0.1:%d" % self.tools_upstream.server_address[1]
         tools_local_url = "http://127.0.0.1:%d" % self.tools_local_upstream.server_address[1]
         self.proxy = start(chat_server.Server(("127.0.0.1", 0), self.dist, url, self.password, self.api_key,
-                                              tools_upstream=tools_url, tools_local_upstream=tools_local_url))
+                                              tools_upstream=tools_url, tools_local_upstream=tools_local_url,
+                                              api_base=getattr(self, "api_base", None),
+                                              api_key_remote=getattr(self, "api_key_remote", None)))
         self.port = self.proxy.server_address[1]
 
     def tearDown(self):
@@ -527,6 +530,94 @@ class ConfigTest(unittest.TestCase):
     def test_main_refuses_network_host_without_password(self):
         with self.assertRaises(SystemExit):
             chat_server.main(["--host", "0.0.0.0", "--port", "0"], env={})
+
+
+class ApiModelsTest(ProxyTest):
+    """One OpenAI-compatible API behind the proxy. LM_SERVE_API_KEY stays unset."""
+
+    def setUp(self):
+        self.api = start(FakeUpstream())
+        self.api.models = []
+        port = self.api.server_address[1]
+        self.api_base = "http://127.0.0.1:%d/v1" % port
+        self.api_key_remote = "test-api-key"
+        super().setUp()
+
+    def tearDown(self):
+        try:
+            super().tearDown()
+        finally:
+            self.api.shutdown()
+            self.api.server_close()
+
+    def test_models_list_appends_prefixed_api_ids(self):
+        self.api.models = [{"id": "gpt-4.1-mini", "context_length": 128000}]
+        resp, data = self.request("GET", "/v1/models")
+        self.assertEqual(resp.status, 200)
+        ids = [m["id"] for m in json.loads(data)["data"]]
+        self.assertEqual(ids, ["fake", "api:gpt-4.1-mini"])
+        api_row = json.loads(data)["data"][1]
+        self.assertEqual(api_row["kevin"]["source"], "api")
+        self.assertEqual(api_row["context_length"], 128000)
+        self.assertNotIn(b"test-api-key", data)
+
+    def test_completion_for_an_api_id_goes_to_the_api_with_the_bare_id(self):
+        self.api.models = [{"id": "gpt-4.1-mini"}]
+        self.request("GET", "/v1/models")  # fill the allowlist
+        body = json.dumps({
+            "model": "api:gpt-4.1-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }).encode()
+        resp, _ = self.request("POST", "/v1/chat/completions", body=body,
+                               headers={"Content-Type": "application/json", "Authorization": "Bearer from-browser"})
+        self.assertEqual(resp.status, 200)
+        self.assertNotIn("/v1/chat/completions", [r[1] for r in self.upstream.requests])
+        posted = [r for r in self.api.requests if r[0] == "POST"]
+        self.assertEqual(len(posted), 1)
+        sent = json.loads(posted[0][3])
+        self.assertEqual(sent["model"], "gpt-4.1-mini")
+        self.assertNotIn("chat_template_kwargs", sent)
+        self.assertEqual(posted[0][2].get("Authorization"), "Bearer test-api-key")
+        self.assertNotIn("from-browser", posted[0][2].get("Authorization", ""))
+
+    def test_a_local_completion_does_not_touch_the_api(self):
+        body = json.dumps({"model": "fake", "messages": [], "stream": True}).encode()
+        self.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+        self.assertEqual([r for r in self.api.requests if r[0] == "POST"], [])
+        self.assertEqual(self.upstream.requests[-1][1], "/v1/chat/completions")
+        self.assertNotIn("Authorization", self.upstream.requests[-1][2])  # LM_SERVE_API_KEY unset in this test
+
+    def test_an_unlisted_api_id_is_refused_and_not_forwarded(self):
+        self.api.models = [{"id": "gpt-4.1-mini"}]
+        self.request("GET", "/v1/models")
+        body = json.dumps({"model": "api:not-a-model", "messages": []}).encode()
+        resp, data = self.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(json.loads(data)["error"]["code"], "unknown_api_model")
+        self.assertNotIn(b"test-api-key", data)
+        self.assertEqual([r for r in self.api.requests if r[0] == "POST"], [])
+
+    def test_a_path_shaped_api_id_is_refused_without_calling_the_api(self):
+        before = len(self.api.requests)
+        for model in ("api:../gpt-4.1-mini", "api:org/model"):
+            body = json.dumps({"model": model, "messages": []}).encode()
+            resp, data = self.request("POST", "/v1/chat/completions", body=body,
+                                      headers={"Content-Type": "application/json"})
+            self.assertEqual(resp.status, 400, model)
+            self.assertEqual(json.loads(data)["error"]["code"], "unknown_api_model", model)
+            self.assertEqual(json.loads(data)["error"]["type"], "invalid_request_error", model)
+            self.assertNotIn(b"test-api-key", data)
+        self.assertEqual(self.api.requests[before:], [])
+
+    def test_api_down_still_returns_the_local_list(self):
+        self.api.shutdown()
+        self.api.server_close()
+        resp, data = self.request("GET", "/v1/models")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual([m["id"] for m in json.loads(data)["data"]], ["fake"])
+        self.assertNotIn(b"test-api-key", data)
 
 
 if __name__ == "__main__":
