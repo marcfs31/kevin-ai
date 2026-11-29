@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../i18n';
 import { ModelCtxPicker } from './ModelCtxPicker';
 
@@ -12,6 +12,21 @@ function renderPicker() {
 }
 
 describe('ModelCtxPicker', () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ configured: false, provider: '' }), { status: 200, headers: { 'Content-Type': 'application/json' } })),
+    );
+  });
+
+  it('includes the API key fields in the model picker', async () => {
+    renderPicker();
+    fireEvent.click(screen.getByRole('button', { name: /Choose model and context window/ }));
+    expect(await screen.findByRole('heading', { name: 'API models' })).toBeTruthy();
+    expect(screen.getByLabelText('Provider')).toBeTruthy();
+    expect(screen.getByLabelText('API key')).toBeTruthy();
+  });
+
   it('is the way to start a model when the server cannot be reached', () => {
     render(
       <I18nProvider locale="en">
@@ -90,7 +105,9 @@ describe('ModelCtxPicker', () => {
     fireEvent.click(screen.getByRole('radio', { name: '8k' }));
     vi.spyOn(window, 'confirm').mockReturnValue(false);
     fireEvent.click(screen.getByRole('button', { name: 'Start' }));
-    await waitFor(() => expect(fetchMock).not.toHaveBeenCalled());
+    await Promise.resolve();
+    const calls = fetchMock.mock.calls as unknown as [RequestInfo | URL, RequestInit | undefined][];
+    expect(calls.some(([url]) => String(url).endsWith('/control/serve'))).toBe(false);
     vi.unstubAllGlobals();
   });
 

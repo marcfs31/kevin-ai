@@ -1,15 +1,50 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../i18n';
 import { ServerPanel } from './ServerPanel';
 
 const tail = `lm-serve exited before becoming healthy:\n${'token dump\n'.repeat(30)}`;
 
+/** The start request, not the API-key status read that the panel also makes. */
+function serveBody(fetchMock: { mock: { calls: unknown[][] } }) {
+  const posted = fetchMock.mock.calls.find((call) => String((call[1] as RequestInit | undefined)?.body ?? '').includes('"model"'));
+  if (!posted) throw new Error('no serve request');
+  return JSON.parse(String((posted[1] as RequestInit).body));
+}
+
 describe('ServerPanel', () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/control/api') {
+          return new Response(JSON.stringify({ configured: false, provider: '' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+  });
+
+  it('offers the API key fields above the model list', async () => {
+    render(
+      <I18nProvider locale="en">
+        <ServerPanel busy={false} onStarted={() => {}} />
+      </I18nProvider>,
+    );
+    expect(screen.getByRole('heading', { name: 'API models' })).toBeTruthy();
+    expect(await screen.findByLabelText('Provider')).toBeTruthy();
+    expect(screen.getByLabelText('API key')).toBeTruthy();
+  });
+
   it('announces a short failure and keeps the log tail out of the alert', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => new Response(JSON.stringify({ ok: false, error: tail }), { status: 502, headers: { 'Content-Type': 'application/json' } })),
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/control/api') {
+          return new Response(JSON.stringify({ configured: false, provider: '' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ ok: false, error: tail }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+      }),
     );
     render(
       <I18nProvider locale="en">
@@ -91,7 +126,7 @@ describe('ServerPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /Start Qwen3\.5-4B Uncensored/ }));
     expect(confirm).toHaveBeenCalledWith('Stop the current model and start Qwen3.5-4B Uncensored?');
     await screen.findByRole('status');
-    const body = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+    const body = serveBody(fetchMock);
     expect(body.model).toBe('qwen-uncensored');
   });
 
@@ -108,7 +143,7 @@ describe('ServerPanel', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     fireEvent.click(screen.getByRole('button', { name: /Start Gemma 4 E4B Uncensored/ }));
     await screen.findByRole('status');
-    const body = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+    const body = serveBody(fetchMock);
     expect(body.model).toBe('gemma-uncensored');
   });
 
@@ -125,7 +160,7 @@ describe('ServerPanel', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     fireEvent.click(screen.getByRole('button', { name: 'Start WhiteRabbitNeo 2.5 7B' }));
     await screen.findByRole('status');
-    const body = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+    const body = serveBody(fetchMock);
     expect(body.model).toBe('whiterabbitneo');
   });
 });
