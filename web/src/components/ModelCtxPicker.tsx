@@ -14,6 +14,7 @@ import {
 } from '../lib/serveModels';
 import { UncensoredMark } from './UncensoredMark';
 import { VisionMark } from './VisionMark';
+import { ApiKeyControl } from './ApiKeyControl';
 import { draftToOptions, EMPTY_SERVE_DRAFT } from './ServerPanel';
 
 type Status =
@@ -29,9 +30,12 @@ interface Props {
   vision?: 'ok' | 'unavailable' | 'unknown' | null;
   busy: boolean;
   onStarted: () => void;
+  /** A key saved from this picker turns the internet on and reloads models. */
+  onApiSaved?: () => void;
+  onApiCleared?: () => void;
 }
 
-export function ModelCtxPicker({ modelName, contextLength, vision = null, busy, onStarted }: Props) {
+export function ModelCtxPicker({ modelName, contextLength, vision = null, busy, onStarted, onApiSaved, onApiCleared }: Props) {
   const { t, locale } = useI18n();
   const uid = useId();
   const panelId = `${uid}-panel`;
@@ -166,6 +170,9 @@ export function ModelCtxPicker({ modelName, contextLength, vision = null, busy, 
           <h2 id={titleId} className="model-picker-title">
             {t('picker.title')}
           </h2>
+          <div className="model-picker-section">
+            <ApiKeyControl onSaved={() => onApiSaved?.()} onCleared={() => onApiCleared?.()} />
+          </div>
           <div className="model-picker-section">
             <h3>{t('picker.model')}</h3>
             <div className="model-picker-groups" role="group" aria-label={t('picker.model')}>

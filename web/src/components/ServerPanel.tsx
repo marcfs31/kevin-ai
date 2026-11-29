@@ -9,6 +9,7 @@ import {
   showsVisionServeMark,
   uncensoredOptions,
 } from '../lib/serveModels';
+import { ApiKeyControl } from './ApiKeyControl';
 import { UncensoredMark } from './UncensoredMark';
 import { VisionMark } from './VisionMark';
 
@@ -79,9 +80,12 @@ interface Props {
   /** Vision status from `/v1/models` for the running model. */
   runningVision?: 'ok' | 'unavailable' | 'unknown' | null;
   onStarted: () => void;
+  /** A key saved from this list turns the internet on and reloads models. */
+  onApiSaved?: () => void;
+  onApiCleared?: () => void;
 }
 
-export function ServerPanel({ busy, runningModel = null, runningVision = null, onStarted }: Props) {
+export function ServerPanel({ busy, runningModel = null, runningVision = null, onStarted, onApiSaved, onApiCleared }: Props) {
   const { t, locale } = useI18n();
   const id = useId();
   const [draft, setDraft] = useState<ServeDraft>(EMPTY_SERVE_DRAFT);
@@ -151,6 +155,7 @@ export function ServerPanel({ busy, runningModel = null, runningVision = null, o
       <p className="hint" id={`${id}-hint`}>
         {t('serve.hint')}
       </p>
+      <ApiKeyControl onSaved={() => onApiSaved?.()} onCleared={() => onApiCleared?.()} />
       <div className="serve-model-groups" role="group" aria-describedby={`${id}-hint`}>
         <div className="model-picker-group">
           <h3 id={`${id}-stock`} className="model-picker-group-title">{t('picker.modelGroupStock')}</h3>

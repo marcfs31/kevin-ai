@@ -232,6 +232,12 @@ function Chat({ state, setState, storage, notice }: {
     setServer({ kind: 'loading' });
     fetchInfo();
   };
+  // Saving a key from the model picker turns the internet on, which is what lets those models show.
+  const onApiSaved = () => {
+    setState((s) => (s.settings.internet.on ? s : { ...s, settings: { ...s.settings, internet: { ...s.settings.internet, on: true } } }));
+    fetchInfo();
+  };
+  const onApiCleared = () => fetchInfo();
 
   // Streamed tokens go to `live`, not `state`, so this saves the user's message as soon as it
   // is sent and the reply once it ends, never once per token.
@@ -550,11 +556,15 @@ function Chat({ state, setState, storage, notice }: {
               vision={server.info.vision}
               busy={busy}
               onStarted={onServeStarted}
+              onApiSaved={onApiSaved}
+              onApiCleared={onApiCleared}
             />
           ) : (
             serverLine && <span className="server-msg">{serverLine}</span>
           )}
-          {server.kind === 'error' && <ModelCtxPicker modelName={null} contextLength={null} busy={busy} onStarted={onServeStarted} />}
+          {server.kind === 'error' && (
+            <ModelCtxPicker modelName={null} contextLength={null} busy={busy} onStarted={onServeStarted} onApiSaved={onApiSaved} onApiCleared={onApiCleared} />
+          )}
           {(shownModels.length > 1 || missingSavedApi) && (
             <ChatModelSelect
               models={shownModels}
@@ -607,6 +617,8 @@ function Chat({ state, setState, storage, notice }: {
           runningModel={info?.model ?? null}
           runningVision={info?.vision ?? null}
           onStarted={onServeStarted}
+          onApiSaved={onApiSaved}
+          onApiCleared={onApiCleared}
         />
         <SettingsPanel settings={state.settings} onChange={updateSettings} />
         <ToolsPanel
@@ -614,7 +626,6 @@ function Chat({ state, setState, storage, notice }: {
           onChange={updateSettings}
           load={toolsOn && mcp.key === mcpKey ? mcp.load : null}
           reload={() => setMcpReload((n) => n + 1)}
-          onModels={() => fetchInfo()}
         />
       </SettingsModal>
       <aside id="sidebar" className="side">
