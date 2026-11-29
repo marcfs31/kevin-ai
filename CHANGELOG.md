@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.14] - 2026-11-29
+
 ### Changed
 - The API key fields sit in the model picker and at the top of Settings → Model on the server, with the models. They are no longer under Tools and internet.
 
